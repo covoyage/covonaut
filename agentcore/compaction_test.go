@@ -1,6 +1,9 @@
 package agentcore
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -184,3 +187,91 @@ func TestFindTailCutByTokensSkipsSystem(t *testing.T) {
 		t.Fatal("expected positive tail cut")
 	}
 }
+
+type compactionTestProvider struct {
+	calls []*ProviderRequest
+	fn    func(callIdx int, req *ProviderRequest) (*ProviderResponse, error)
+}
+
+func (p *compactionTestProvider) Complete(_ context.Context, req *ProviderRequest) (*ProviderResponse, error) {
+	idx := len(p.calls)
+	p.calls = append(p.calls, req)
+	return p.fn(idx, req)
+}
+
+func (p *compactionTestProvider) Stream(context.Context, *ProviderRequest) (<-chan StreamDelta, error) {
+	return nil, errors.New("stream unused")
+}
+
+func TestRunCompactionStripsThinkingDisablesReasoningAndRetriesOverflow(t *testing.T) {
+	state := NewState()
+	state.AddMessage(Message{Role: RoleSystem, Content: "system"})
+	for i := 0; i < 10; i++ {
+		state.AddMessage(Message{Role: RoleUser, Content: strings.Repeat("user turn details ", 120)})
+		state.AddMessage(Message{
+			Role:    RoleAssistant,
+			Content: "visible assistant answer",
+			Blocks: []ContentBlock{
+				{Kind: BlockKindThinking, Text: "HIDDEN_THOUGHT_" + strings.Repeat("scratchpad ", 400)},
+				{Kind: BlockKindText, Text: "visible assistant answer"},
+			},
+		})
+	}
+
+	prov := &compactionTestProvider{
+		fn: func(callIdx int, req *ProviderRequest) (*ProviderResponse, error) {
+			if req.Thinking == nil || req.Thinking.VisibleThoughtsEnabled() {
+				t.Fatalf("call %d did not disable visible thinking on compaction request: %+v", callIdx, req.Thinking)
+			}
+			if strings.Contains(req.Messages[1].Content, "HIDDEN_THOUGHT_") {
+				t.Fatalf("call %d leaked historical thinking text into compaction input", callIdx)
+			}
+			if callIdx == 0 {
+				return nil, errors.New("maximum context length exceeded")
+			}
+			return &ProviderResponse{Content: "compact summary", FinishReason: "stop"}, nil
+		},
+	}
+
+	cut, err := runCompaction(context.Background(), prov, "test-model", state, 500, false, 1, "", newCompactionState(), "", nil, "", "", 4000)
+	if err != nil {
+		t.Fatalf("runCompaction failed: %v", err)
+	}
+	if cut == 0 {
+		t.Fatal("expected messages to be compacted")
+	}
+	if len(prov.calls) != 2 {
+		t.Fatalf("expected 2 calls (initial + reduced retry), got %d", len(prov.calls))
+	}
+	if len(prov.calls[1].Messages[1].Content) >= len(prov.calls[0].Messages[1].Content) {
+		t.Fatalf("retry did not shrink compaction input: first=%d retry=%d",
+			len(prov.calls[0].Messages[1].Content), len(prov.calls[1].Messages[1].Content))
+	}
+}
+
+func TestRunCompactionRetriesOnLengthTruncatedEmptySummary(t *testing.T) {
+	state := NewState()
+	state.AddMessage(Message{Role: RoleSystem, Content: "system"})
+	for i := 0; i < 8; i++ {
+		state.AddMessage(Message{Role: RoleUser, Content: strings.Repeat("discussion ", 150)})
+		state.AddMessage(Message{Role: RoleAssistant, Content: strings.Repeat("reply ", 150)})
+	}
+
+	prov := &compactionTestProvider{
+		fn: func(callIdx int, _ *ProviderRequest) (*ProviderResponse, error) {
+			if callIdx == 0 {
+				return &ProviderResponse{Content: "   ", FinishReason: "length"}, nil
+			}
+			return &ProviderResponse{Content: "recovered summary", FinishReason: "stop"}, nil
+		},
+	}
+
+	cut, err := runCompaction(context.Background(), prov, "test-model", state, 300, false, 1, "", newCompactionState(), "", nil, "", "", 6000)
+	if err != nil || cut == 0 {
+		t.Fatalf("expected successful retry compaction, cut=%d err=%v", cut, err)
+	}
+	if len(prov.calls) != 2 {
+		t.Fatalf("expected 2 calls for truncated-empty retry, got %d", len(prov.calls))
+	}
+}
+

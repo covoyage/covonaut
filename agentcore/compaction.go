@@ -257,7 +257,129 @@ func findLatestContextSummary(msgs []Message, searchStart int64, searchEnd int64
 	return -1, ""
 }
 
-func runCompaction(ctx context.Context, provider Provider, model string, state *AgentState, keepRecentTokens int64, structured bool, protectFirstN int, focusTopic string, compState *compactionState, compressionModel string, compressionProvider Provider, compressionBaseURL string, compressionAPIKey string) (int64, error) {
+// messageStringForCompaction formats a message for the compaction summarizer,
+// omitting thinking blocks so historical scratchpad tokens do not crowd out
+// the compaction budget.
+func messageStringForCompaction(m Message) string {
+	if len(m.Blocks) > 0 {
+		filtered := make([]ContentBlock, 0, len(m.Blocks))
+		for _, bl := range m.Blocks {
+			if bl.Kind == BlockKindThinking {
+				continue
+			}
+			filtered = append(filtered, bl)
+		}
+		m.Blocks = filtered
+	}
+	return MessageStringForSummary(m)
+}
+
+// buildCompactionTranscript formats turnsToSummarize for the summarizer LLM
+// and, when maxTokens > 0, bounds total size via per-turn capping plus
+// head+tail slicing so the compaction request itself fits the model window.
+func buildCompactionTranscript(turns []Message, maxTokens int64) string {
+	entries := make([]string, len(turns))
+	var totalTokens int64
+	for i, msg := range turns {
+		entry := fmt.Sprintf("[%s]: %s\n", msg.Role, messageStringForCompaction(msg))
+		entries[i] = entry
+		totalTokens += EstimateTokens(entry)
+	}
+	if maxTokens <= 0 || totalTokens <= maxTokens {
+		return strings.Join(entries, "")
+	}
+
+	// First pass: trim individual oversized entries to share budget across turns.
+	perEntryTokens := maxTokens / int64(len(entries))
+	minPerEntry := int64(128)
+	if half := maxTokens / 2; half > 0 && half < minPerEntry {
+		minPerEntry = half
+	}
+	if perEntryTokens < minPerEntry {
+		perEntryTokens = minPerEntry
+	}
+	perEntryRunes := int(perEntryTokens * 3)
+	totalTokens = 0
+	for i, entry := range entries {
+		if runes := []rune(entry); len(runes) > perEntryRunes {
+			head := perEntryRunes * 2 / 3
+			tail := perEntryRunes - head
+			if tail > 0 && head+tail < len(runes) {
+				entries[i] = string(runes[:head]) + "\n...[truncated for compaction]...\n" + string(runes[len(runes)-tail:])
+			} else {
+				entries[i] = string(runes[:perEntryRunes]) + "...[truncated]\n"
+			}
+		}
+		totalTokens += EstimateTokens(entries[i])
+	}
+	if totalTokens <= maxTokens {
+		return strings.Join(entries, "")
+	}
+
+	// Second pass: keep head and tail entries within maxTokens.
+	const marker = "\n[... middle conversation turns omitted to fit compaction window ...]\n"
+	remaining := maxTokens - EstimateTokens(marker)
+	if remaining < 64 {
+		remaining = 64
+	}
+	headBudget := remaining / 3
+	tailBudget := remaining - headBudget
+
+	var headParts []string
+	var headUsed int64
+	headEnd := 0
+	for headEnd < len(entries) {
+		t := EstimateTokens(entries[headEnd])
+		if headEnd > 0 && headUsed+t > headBudget {
+			break
+		}
+		headParts = append(headParts, entries[headEnd])
+		headUsed += t
+		headEnd++
+		if headUsed >= headBudget {
+			break
+		}
+	}
+
+	var tailParts []string
+	var tailUsed int64
+	tailStart := len(entries)
+	for tailStart > headEnd {
+		t := EstimateTokens(entries[tailStart-1])
+		if len(tailParts) > 0 && tailUsed+t > tailBudget {
+			break
+		}
+		tailParts = append(tailParts, entries[tailStart-1])
+		tailUsed += t
+		tailStart--
+		if tailUsed >= tailBudget {
+			break
+		}
+	}
+	for i, j := 0, len(tailParts)-1; i < j; i, j = i+1, j-1 {
+		tailParts[i], tailParts[j] = tailParts[j], tailParts[i]
+	}
+
+	var sb strings.Builder
+	for _, p := range headParts {
+		sb.WriteString(p)
+	}
+	if headEnd < tailStart {
+		sb.WriteString(marker)
+	}
+	for _, p := range tailParts {
+		sb.WriteString(p)
+	}
+	out := sb.String()
+	// Final character cap guard if a single entry still exceeded budget.
+	maxRunes := int(maxTokens * 3)
+	if runes := []rune(out); maxRunes > 0 && len(runes) > maxRunes {
+		out = string(runes[:maxRunes]) + "\n...[truncated]\n"
+	}
+	return out
+}
+
+func runCompaction(ctx context.Context, provider Provider, model string, state *AgentState, keepRecentTokens int64, structured bool, protectFirstN int, focusTopic string, compState *compactionState, compressionModel string, compressionProvider Provider, compressionBaseURL string, compressionAPIKey string, contextWindow int64) (int64, error) {
 	msgs := state.Messages()
 
 	nMessages := len(msgs)
@@ -332,31 +454,40 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		prevSummaryContext = fmt.Sprintf("\n\nPrevious summary (iterative update):\n%s\n\n", compState.previousSummary)
 	}
 
-	var sb strings.Builder
-	for _, msg := range turnsToSummarize {
-		sb.WriteString(fmt.Sprintf("[%s]: %s\n", msg.Role, MessageStringForSummary(msg)))
-	}
-
 	sysPrompt := compactionSystemPrompt
-	userBody := fmt.Sprintf("Summarize this conversation:%s\n\n%s", prevSummaryContext, sb.String())
-
-	if focusTopic != "" {
-		userBody = fmt.Sprintf("Focus on preserving information related to: %s\n\n%s", focusTopic, userBody)
-	}
-
 	maxSummaryTokens := int64(1024)
 	if structured {
 		sysPrompt = structuredCompactionSystemPrompt
-		userBody = fmt.Sprintf("Summarize this conversation transcript into the required JSON object:%s\n\n%s", prevSummaryContext, sb.String())
-		if focusTopic != "" {
-			userBody = fmt.Sprintf("Focus on preserving information related to: %s\n\n%s", focusTopic, userBody)
-		}
 		if targetTokens > 0 {
 			maxSummaryTokens = targetTokens
 		} else {
 			maxSummaryTokens = 2048
 		}
 	}
+
+	buildSummaryBody := func(maxTranscriptTokens int64) string {
+		transcript := buildCompactionTranscript(turnsToSummarize, maxTranscriptTokens)
+		body := fmt.Sprintf("Summarize this conversation:%s\n\n%s", prevSummaryContext, transcript)
+		if structured {
+			body = fmt.Sprintf("Summarize this conversation transcript into the required JSON object:%s\n\n%s", prevSummaryContext, transcript)
+		}
+		if focusTopic != "" {
+			body = fmt.Sprintf("Focus on preserving information related to: %s\n\n%s", focusTopic, body)
+		}
+		return body
+	}
+
+	var maxTranscriptTokens int64
+	if contextWindow > 0 {
+		overhead := EstimateTokens(sysPrompt) + EstimateTokens(prevSummaryContext) + EstimateTokens(focusTopic) + maxSummaryTokens + 512
+		if budget := contextWindow - overhead; budget > 0 {
+			maxTranscriptTokens = budget
+		} else {
+			maxTranscriptTokens = 1024
+		}
+	}
+
+	userBody := buildSummaryBody(maxTranscriptTokens)
 
 	compProvider := provider
 	compModel := model
@@ -375,9 +506,33 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		},
 		Temperature: 0,
 		MaxTokens:   maxSummaryTokens,
+		Thinking:    &ThinkingConfig{IncludeThoughts: false, Display: ThinkingDisplayOmitted},
 	}
 
 	resp, err := compProvider.Complete(ctx, summaryReq)
+	truncatedEmpty := err == nil && resp != nil && strings.TrimSpace(resp.Content) == "" && resp.FinishReason == "length"
+	if IsContextOverflowError(err) || truncatedEmpty {
+		currentTokens := EstimateTokens(userBody)
+		retryBudget := maxTranscriptTokens / 2
+		if retryBudget <= 0 || (currentTokens > 0 && currentTokens/2 < retryBudget) {
+			retryBudget = currentTokens / 2
+		}
+		if retryBudget < 128 {
+			retryBudget = 128
+		}
+		reducedBody := buildSummaryBody(retryBudget)
+		if reducedBody != userBody {
+			retryReq := *summaryReq
+			retryReq.Messages = []Message{
+				{Role: RoleSystem, Content: sysPrompt},
+				{Role: RoleUser, Content: reducedBody},
+			}
+			resp, err = compProvider.Complete(ctx, &retryReq)
+		}
+	}
+	if err == nil && resp != nil && strings.TrimSpace(resp.Content) == "" && resp.FinishReason == "length" {
+		err = fmt.Errorf("compaction summary truncated before producing visible content")
+	}
 	strict, _ := ctx.Value(strictCompactionKey{}).(bool)
 	if strict {
 		if ctx.Err() != nil {

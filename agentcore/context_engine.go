@@ -230,6 +230,7 @@ func (e *CompressorEngine) Compress(ctx context.Context, msgs []Message, focusTo
 		e.compressionProvider,
 		e.compressionBaseURL,
 		e.compressionAPIKey,
+		e.contextLength,
 	)
 	if err != nil {
 		return msgs, 0, err

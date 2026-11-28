@@ -176,3 +176,32 @@ func TestApplyFullJitterNonPositive(t *testing.T) {
 		t.Fatalf("expected negative delay to be returned unchanged, got %v", got)
 	}
 }
+
+type cappedRetryTimeoutErr struct{ cap int64 }
+
+func (e cappedRetryTimeoutErr) Error() string             { return "timeout while buffering tool arguments" }
+func (e cappedRetryTimeoutErr) MaxProviderRetries() int64 { return e.cap }
+
+func TestCallTargetWithRetryHonorsErrorRetryCap(t *testing.T) {
+	calls := 0
+	prov := &compactionTestProvider{
+		fn: func(_ int, _ *ProviderRequest) (*ProviderResponse, error) {
+			calls++
+			return nil, cappedRetryTimeoutErr{cap: 1}
+		},
+	}
+	ag := New(Config{
+		ModelConfig: ModelConfig{Model: "m", Provider: prov},
+		RetryConfig: &RetryConfig{MaxRetries: 4, BaseDelayMs: 1, MaxDelayMs: 5},
+	})
+	defer ag.Close()
+
+	_, err := ag.callTargetWithRetry(t.Context(), &ProviderRequest{Model: "m"}, ModelTarget{Name: "primary", Model: "m", Provider: prov})
+	if err == nil {
+		t.Fatal("expected error after capped retries")
+	}
+	if calls != 2 { // 1 initial attempt + 1 capped retry
+		t.Fatalf("expected 2 total provider calls (1 initial + 1 retry), got %d", calls)
+	}
+}
+

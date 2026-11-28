@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,12 +24,13 @@ type NetworkPolicy struct {
 }
 
 type ClientConfig struct {
-	VerifyIdentity   func(context.Context, string, string) error
-	Policy           NetworkPolicy
-	Timeout          time.Duration
-	MaxResponseBytes int64
-	MaxEntries       int
-	HeadersByOrigin  map[string]http.Header
+	VerifyIdentity            func(context.Context, string, string) error
+	Policy                    NetworkPolicy
+	Timeout                   time.Duration
+	MaxResponseBytes          int64
+	MaxExecutionResponseBytes int64
+	MaxEntries                int
+	HeadersByOrigin           map[string]http.Header
 }
 
 type Client struct {
@@ -50,7 +52,7 @@ func NewClient(config ClientConfig) *Client {
 	config.Policy.AllowedHosts = append([]string(nil), config.Policy.AllowedHosts...)
 	headers := make(map[string]http.Header, len(config.HeadersByOrigin))
 	for origin, value := range config.HeadersByOrigin {
-		headers[origin] = value.Clone()
+		headers[normalizeOrigin(origin)] = value.Clone()
 	}
 	config.HeadersByOrigin = headers
 	client := &Client{config: config}
@@ -71,7 +73,7 @@ func NewClient(config ClientConfig) *Client {
 			request.Header.Set("Content-Type", via[0].Header.Get("Content-Type"))
 		}
 		for _, key := range []string{"Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-Id"} {
-			if request.URL.Scheme == via[len(via)-1].URL.Scheme && request.URL.Host == via[len(via)-1].URL.Host {
+			if urlOrigin(request.URL) == urlOrigin(via[len(via)-1].URL) {
 				request.Header.Set(key, via[len(via)-1].Header.Get(key))
 			}
 		}
@@ -157,8 +159,35 @@ func (client *Client) dial(ctx context.Context, network, address string) (net.Co
 	return nil, lastErr
 }
 
+func normalizeOrigin(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.TrimSpace(raw)
+	}
+	return urlOrigin(parsed)
+}
+
+func urlOrigin(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
+	scheme := strings.ToLower(target.Scheme)
+	host := strings.ToLower(target.Hostname())
+	port := target.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
+}
+
 func (client *Client) headers(target *url.URL) http.Header {
-	value := client.config.HeadersByOrigin[target.Scheme+"://"+target.Host].Clone()
+	value := client.config.HeadersByOrigin[urlOrigin(target)].Clone()
 	if value == nil {
 		value = make(http.Header)
 	}
@@ -264,7 +293,8 @@ func (client *Client) Discover(ctx context.Context, origin string) (*Manifest, e
 		}
 		return nil, pageErr
 	}
-	if !strings.Contains(contentType, "text/html") {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if mediaType != "text/html" {
 		if manifest != nil {
 			return manifest, nil
 		}
@@ -533,7 +563,8 @@ func (client *Client) SearchEndpoint(ctx context.Context, endpoint string, reque
 		if _, err := Publisher(referral.Identifier); err != nil {
 			return nil, err
 		}
-		if referral.DisplayName == "" || (referral.Type != TypeRegistry && referral.Type != "application/ai-registry") {
+		refMediaType, _, err := mime.ParseMediaType(referral.Type)
+		if err != nil || referral.DisplayName == "" || (refMediaType != TypeRegistry && refMediaType != "application/ai-registry") {
 			return nil, fmt.Errorf("ard: invalid referral")
 		}
 		parsed, err := url.Parse(referral.URL)

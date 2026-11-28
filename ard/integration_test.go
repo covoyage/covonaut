@@ -152,6 +152,22 @@ func TestA2AResolutionAndAuthorization(t *testing.T) {
 	if _, err := io.ReadAll(response.Body); err == nil {
 		t.Fatal("execution ignored size limit")
 	}
+
+	// Explicit MaxExecutionResponseBytes overrides MaxResponseBytes for execution responses.
+	execBounded := NewClient(ClientConfig{
+		Policy:                    NetworkPolicy{AllowHTTP: true, AllowPrivate: true},
+		MaxResponseBytes:          4,
+		MaxExecutionResponseBytes: 4096,
+	})
+	defer execBounded.Close()
+	execResp, err := execBounded.executionHTTPClient().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer execResp.Body.Close()
+	if _, err := io.ReadAll(execResp.Body); err != nil {
+		t.Fatalf("MaxExecutionResponseBytes override failed: %v", err)
+	}
 }
 
 func TestMCPBridgeUsesResolvedEndpoint(t *testing.T) {

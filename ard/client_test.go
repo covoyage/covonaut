@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -396,3 +397,99 @@ func TestHTMLDiscoveryRespectsDocumentBase(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManifestHandlerConditionalIfNoneMatchVariants(t *testing.T) {
+	handler, err := NewManifestHandler(Manifest{Entries: []Entry{fixtureEntry()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, ManifestPath, nil))
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag")
+	}
+
+	for _, header := range []string{
+		etag,
+		"W/" + etag,
+		`"other", ` + etag,
+		`"other", W/` + etag + `, "more"`,
+		"*",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, ManifestPath, nil)
+		req.Header.Set("If-None-Match", header)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match %q returned %d, want 304", header, rec.Code)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, ManifestPath, nil)
+	req.Header.Set("If-None-Match", `"different"`)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("non-matching If-None-Match returned %d, want 200", rec.Code)
+	}
+}
+
+func TestDiscoveryCaseInsensitiveHTMLAndParameterizedReferralMIME(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case ManifestPath:
+			http.NotFound(writer, request)
+		case "/":
+			writer.Header().Set("Content-Type", "TEXT/HTML; charset=UTF-8")
+			_, _ = writer.Write([]byte(`<link rel="ard" href="/manifest.json">`))
+		case "/manifest.json":
+			_ = json.NewEncoder(writer).Encode(Manifest{Entries: []Entry{fixtureEntry()}})
+		case "/search":
+			_ = json.NewEncoder(writer).Encode(SearchResponse{
+				Results: []SearchResult{},
+				Referrals: []RegistryReferral{{
+					Identifier:  "urn:air:registry.example.com:child",
+					DisplayName: "Child",
+					Type:        TypeRegistry + "; charset=utf-8",
+					URL:         "https://registry.example.com/search",
+				}},
+			})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	client := localClient()
+	defer client.Close()
+	if _, err := client.Discover(context.Background(), server.URL); err != nil {
+		t.Fatalf("uppercase TEXT/HTML content-type should succeed: %v", err)
+	}
+	resp, err := client.Search(context.Background(), server.URL, SearchRequest{Query: Query{Text: "demo"}})
+	if err != nil {
+		t.Fatalf("parameterized referral media type should succeed: %v", err)
+	}
+	if len(resp.Referrals) != 1 {
+		t.Fatalf("expected 1 referral, got %d", len(resp.Referrals))
+	}
+}
+
+func TestHeadersByOriginNormalization(t *testing.T) {
+	client := NewClient(ClientConfig{
+		HeadersByOrigin: map[string]http.Header{
+			"HTTPS://Example.COM:443": {"Authorization": {"Bearer normalized"}},
+		},
+	})
+	defer client.Close()
+
+	target, _ := url.Parse("https://example.com/resource")
+	if got := client.headers(target).Get("Authorization"); got != "Bearer normalized" {
+		t.Fatalf("normalized origin header = %q, want %q", got, "Bearer normalized")
+	}
+	otherPort, _ := url.Parse("https://example.com:8443/resource")
+	if got := client.headers(otherPort).Get("Authorization"); got != "" {
+		t.Fatalf("different port leaked credentials: %q", got)
+	}
+}
+

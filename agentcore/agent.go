@@ -759,6 +759,13 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 			if lc := a.lifecycle(); lc != nil {
 				arc := &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: turn}
 				if err := lc.BeforeTurn(ctx, arc); err != nil {
+					var stopHook interface{ HookStopReason() string }
+					if errors.As(err, &stopHook) {
+						reason := stopHook.HookStopReason()
+						a.state.SetStatus(StatusFinished)
+						a.emit(ctx, &AgentEndEvent{baseEvent: newBase(EventAgentEnd), AgentName: a.config.Name})
+						return reason, nil
+					}
 					ne := NewNodeError("lifecycle before_turn failed", err, a.config.Name, fmt.Sprintf("turn:%d", turn))
 					a.state.SetStatus(StatusError)
 					a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: ne})
@@ -1408,13 +1415,26 @@ func (a *Agent) callTargetWithRetry(ctx context.Context, req *ProviderRequest, t
 	if maxRetries <= 0 {
 		maxRetries = 3
 	}
+	effectiveMaxRetries := maxRetries
+	applyRetryCap := func(e error) {
+		var retryCap interface{ MaxProviderRetries() int64 }
+		if errors.As(e, &retryCap) {
+			if capVal := retryCap.MaxProviderRetries(); capVal >= 0 && capVal < effectiveMaxRetries {
+				effectiveMaxRetries = capVal
+			}
+		}
+	}
+	applyRetryCap(err)
+	if effectiveMaxRetries <= 0 {
+		return resp, err
+	}
 	budget, _ := ctx.Value(providerRetryBudgetKey{}).(*providerRetryBudget)
 	if budget == nil {
 		ctx = a.withProviderRetryBudget(ctx)
 		budget = ctx.Value(providerRetryBudgetKey{}).(*providerRetryBudget)
 	}
 
-	for attempt := int64(1); attempt <= maxRetries; attempt++ {
+	for attempt := int64(1); attempt <= effectiveMaxRetries; attempt++ {
 		delay := applyFullJitter(retryDelay(attempt, cfg))
 		var failure *ProviderFailure
 		if errors.As(NormalizeProviderFailure(err, 0), &failure) && failure.retryAfter > delay {
@@ -1426,7 +1446,7 @@ func (a *Agent) callTargetWithRetry(ctx context.Context, req *ProviderRequest, t
 		a.emit(ctx, &AutoRetryEvent{
 			baseEvent:  newBase(EventAutoRetry),
 			Attempt:    attempt,
-			MaxRetries: maxRetries,
+			MaxRetries: effectiveMaxRetries,
 			Delay:      delay,
 			Err:        err,
 		})
@@ -1444,9 +1464,10 @@ func (a *Agent) callTargetWithRetry(ctx context.Context, req *ProviderRequest, t
 		if !IsRetryableError(err) {
 			return resp, err
 		}
+		applyRetryCap(err)
 	}
 
-	return resp, fmt.Errorf("after %d retries: %w", maxRetries, err)
+	return resp, fmt.Errorf("after %d retries: %w", effectiveMaxRetries, err)
 }
 
 // --- internal helpers ---

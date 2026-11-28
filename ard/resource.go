@@ -209,7 +209,11 @@ func (transport *executionTransport) RoundTrip(request *http.Request) (*http.Res
 	if err != nil {
 		return nil, err
 	}
-	response.Body = &limitedBody{ReadCloser: response.Body, remaining: transport.client.config.MaxResponseBytes}
+	limit := transport.client.config.MaxExecutionResponseBytes
+	if limit <= 0 {
+		limit = transport.client.config.MaxResponseBytes
+	}
+	response.Body = &limitedBody{ReadCloser: response.Body, remaining: limit}
 	return response, nil
 }
 
