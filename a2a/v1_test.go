@@ -767,6 +767,78 @@ func TestA2AV1NullDataPartRoundTrips(t *testing.T) {
 	}
 }
 
+func TestA2AV1RESTFullParityCRUDListAndExtendedCard(t *testing.T) {
+	handler := newMockHandler()
+	srv := NewServer(handler,
+		WithAllowPrivateV1PushTargets(true),
+		WithExtendedAgentCard(V1AgentCard{
+			Name:        "extended-rest-agent",
+			Description: "Extended details",
+			Version:     "1.0.0",
+		}),
+	)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := NewClient(ts.URL+"/rest", WithRESTTransport()).V1()
+	ctx := context.Background()
+
+	// 1. SendMessage via REST
+	sent, err := client.SendMessage(ctx, V1SendMessageRequest{
+		Message: V1Message{
+			MessageID: "m-rest-1",
+			ContextID: "ctx-rest",
+			Role:      "ROLE_USER",
+			Parts:     []V1Part{NewV1TextPart("hello rest")},
+		},
+	})
+	if err != nil || sent.Task == nil {
+		t.Fatalf("REST SendMessage failed: (%+v, %v)", sent, err)
+	}
+	taskID := sent.Task.ID
+
+	// 2. GetTask & ListTasks via REST
+	gotTask, err := client.GetTask(ctx, V1GetTaskRequest{ID: taskID})
+	if err != nil || gotTask.ID != taskID {
+		t.Fatalf("REST GetTask failed: (%+v, %v)", gotTask, err)
+	}
+	listed, err := client.ListTasks(ctx, V1ListTasksRequest{ContextID: "ctx-rest", PageSize: 10})
+	if err != nil || len(listed.Tasks) != 1 || listed.Tasks[0].ID != taskID {
+		t.Fatalf("REST ListTasks failed: (%+v, %v)", listed, err)
+	}
+
+	// 3. Push Notification Config CRUD via REST
+	createdCfg, err := client.CreateTaskPushNotificationConfig(ctx, V1TaskPushNotificationConfig{
+		TaskID: taskID,
+		ID:     "cfg-1",
+		URL:    "http://127.0.0.1:9999/hook",
+		Token:  "tok-1",
+	})
+	if err != nil || createdCfg.ID != "cfg-1" {
+		t.Fatalf("REST CreateTaskPushNotificationConfig failed: (%+v, %v)", createdCfg, err)
+	}
+	fetchedCfg, err := client.GetTaskPushNotificationConfig(ctx, V1PushConfigRef{TaskID: taskID, ID: "cfg-1"})
+	if err != nil || fetchedCfg.URL != "http://127.0.0.1:9999/hook" {
+		t.Fatalf("REST GetTaskPushNotificationConfig failed: (%+v, %v)", fetchedCfg, err)
+	}
+	listedCfgs, err := client.ListTaskPushNotificationConfigs(ctx, V1ListPushConfigsRequest{TaskID: taskID, PageSize: 10})
+	if err != nil || len(listedCfgs.Configs) != 1 || listedCfgs.Configs[0].ID != "cfg-1" {
+		t.Fatalf("REST ListTaskPushNotificationConfigs failed: (%+v, %v)", listedCfgs, err)
+	}
+	if err := client.DeleteTaskPushNotificationConfig(ctx, V1PushConfigRef{TaskID: taskID, ID: "cfg-1"}); err != nil {
+		t.Fatalf("REST DeleteTaskPushNotificationConfig failed: %v", err)
+	}
+	if _, err := client.GetTaskPushNotificationConfig(ctx, V1PushConfigRef{TaskID: taskID, ID: "cfg-1"}); err == nil {
+		t.Fatal("expected deleted push config to return error")
+	}
+
+	// 4. GetExtendedAgentCard via REST
+	extCard, err := client.GetExtendedAgentCard(ctx)
+	if err != nil || extCard.Name != "extended-rest-agent" {
+		t.Fatalf("REST GetExtendedAgentCard failed: (%+v, %v)", extCard, err)
+	}
+}
+
 func TestA2AV1ScalarDataSurvivesTaskSnapshot(t *testing.T) {
 	message, err := messageToLegacy(V1Message{
 		MessageID: "snapshot-data", Role: "ROLE_USER", Parts: []V1Part{NewV1DataPart([]any{"a", 2.0}, "application/json")},

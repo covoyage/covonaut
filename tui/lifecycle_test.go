@@ -206,6 +206,30 @@ func TestTickBoundToLifecycleBeforeStart(t *testing.T) {
 	}
 }
 
+func TestTUIRunSuspendedPausesAndResumesTerminal(t *testing.T) {
+	vt := terminal.NewVirtualTerminal(80, 24)
+	app := NewTUI(vt, TUIOptions{AltScreen: true, MouseMode: "sgr"})
+	if err := app.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer app.Stop()
+
+	ran := false
+	err := app.RunSuspended(func() error {
+		ran = true
+		if !app.suspended.Load() {
+			t.Error("expected TUI to be marked suspended during callback")
+		}
+		return nil
+	})
+	if err != nil || !ran {
+		t.Fatalf("RunSuspended failed: ran=%v err=%v", ran, err)
+	}
+	if app.suspended.Load() {
+		t.Fatal("TUI remained suspended after RunSuspended returned")
+	}
+}
+
 // failingTerminal is a Terminal stub whose Start and/or Stop return
 // injected errors. Used to exercise error-propagation paths in TUI.
 type failingTerminal struct {

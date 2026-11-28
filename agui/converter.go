@@ -174,11 +174,70 @@ func (c *Converter) StateSnapshot(t time.Time, state any) StateSnapshotEvent {
 	}
 }
 
-func (c *Converter) StateDelta(t time.Time, ops []jsonPatchOp) StateDeltaEvent {
+func (c *Converter) StateDelta(t time.Time, ops []JSONPatchOp) StateDeltaEvent {
 	return StateDeltaEvent{
 		BaseEvent: baseEvent(EventStateDelta, t),
 		Delta:     ops,
 	}
+}
+
+func (c *Converter) ActivitySnapshot(t time.Time, messageID, activityType string, content any, replace bool) ActivitySnapshotEvent {
+	return ActivitySnapshotEvent{
+		BaseEvent:    baseEvent(EventActivitySnapshot, t),
+		MessageID:    messageID,
+		ActivityType: activityType,
+		Content:      content,
+		Replace:      replace,
+	}
+}
+
+func (c *Converter) ActivityDelta(t time.Time, messageID, activityType string, patch []JSONPatchOp) ActivityDeltaEvent {
+	return ActivityDeltaEvent{
+		BaseEvent:    baseEvent(EventActivityDelta, t),
+		MessageID:    messageID,
+		ActivityType: activityType,
+		Patch:        patch,
+	}
+}
+
+// MessagesToAgent converts AG-UI wire messages into agentcore messages so
+// stateless clients can pass prior conversation history on RunAgentInput.
+func MessagesToAgent(msgs []Message) []agentcore.Message {
+	out := make([]agentcore.Message, 0, len(msgs))
+	for _, m := range msgs {
+		var role agentcore.Role
+		switch m.Role {
+		case MessageRoleUser:
+			role = agentcore.RoleUser
+		case MessageRoleAssistant:
+			role = agentcore.RoleAssistant
+		case MessageRoleSystem, MessageRoleDeveloper:
+			role = agentcore.RoleSystem
+		case MessageRoleTool:
+			role = agentcore.RoleTool
+		default:
+			role = agentcore.RoleUser
+		}
+		am := agentcore.Message{
+			ID:         m.ID,
+			Role:       role,
+			Content:    m.Content,
+			Name:       m.Name,
+			ToolCallID: m.ToolCallID,
+		}
+		if len(m.ToolCalls) > 0 {
+			am.ToolCalls = make([]agentcore.ToolCall, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				am.ToolCalls = append(am.ToolCalls, agentcore.ToolCall{
+					ID:        tc.ID,
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				})
+			}
+		}
+		out = append(out, am)
+	}
+	return out
 }
 
 func (c *Converter) Convert(e agentcore.Event) []any {

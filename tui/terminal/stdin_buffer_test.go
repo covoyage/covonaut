@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/covoyage/covonaut/tui/core"
 )
 
 func TestStdinBufferBasicKeys(t *testing.T) {
@@ -96,6 +98,22 @@ func TestStdinBufferFlushEscLone(t *testing.T) {
 	b.mu.Unlock()
 	if still != 0 {
 		t.Fatalf("buffer should be empty after FlushEsc, has %d bytes", still)
+	}
+}
+
+func TestStdinBufferPreservesMixedEventOrderAndMidBufferMouse(t *testing.T) {
+	b := NewStdinBuffer()
+	defer b.Close()
+	var seq []string
+	b.OnKey(func(d string) { seq = append(seq, "key:"+d) })
+	b.OnPaste(func(p string) { seq = append(seq, "paste:"+p) })
+	b.OnMouse(func(m core.MouseMsg) { seq = append(seq, "mouse") })
+
+	// Keystroke, then bracketed paste, then keystroke, then SGR mouse click, then keystroke.
+	b.FeedString("a\x1b[200~hello\x1b[201~b\x1b[<0;5;3Mc")
+	want := []string{"key:a", "paste:hello", "key:b", "mouse", "key:c"}
+	if strings.Join(seq, ",") != strings.Join(want, ",") {
+		t.Fatalf("event order = %v, want %v", seq, want)
 	}
 }
 

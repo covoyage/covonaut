@@ -67,7 +67,7 @@ func NewTodoPanel() *TodoPanel {
 		"todo.up":     {DefaultKeys: []string{"up", "ctrl+p"}},
 		"todo.down":   {DefaultKeys: []string{"down", "ctrl+n"}},
 		"todo.toggle": {DefaultKeys: []string{"enter", "space"}},
-		"todo.close":  {DefaultKeys: []string{"esc"}},
+		"todo.close":  {DefaultKeys: []string{"escape"}},
 	})
 	return &TodoPanel{
 		theme: DefaultTodoPanelTheme(),

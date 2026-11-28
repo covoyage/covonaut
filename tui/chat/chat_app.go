@@ -326,7 +326,7 @@ func newChatApp(cfg ChatAppConfig) *ChatApp {
 			// Force a refresh only when switching to a file/folder browser so
 			// that cascading providers activate immediately.
 			if strings.HasPrefix(newValue, "@file:") || strings.HasPrefix(newValue, "@folder:") {
-				chatApp.ac.Refresh(newValue, int64(len(newValue)))
+				chatApp.ac.Refresh(newValue, chatApp.editor.CursorRuneOffset())
 			}
 			chatApp.host.Focus(chatApp.editor)
 			chatApp.host.RequestRender()
@@ -340,7 +340,7 @@ func newChatApp(cfg ChatAppConfig) *ChatApp {
 				// Remove the last path segment (file or directory).
 				newValue := popLastPathSegment(value)
 				chatApp.editor.SetValue(newValue)
-				chatApp.ac.Refresh(newValue, int64(len(newValue)))
+				chatApp.ac.Refresh(newValue, chatApp.editor.CursorRuneOffset())
 			}
 			chatApp.host.RequestRender()
 		})
@@ -368,7 +368,7 @@ func newChatApp(cfg ChatAppConfig) *ChatApp {
 			if chatApp.skipRefresh {
 				chatApp.skipRefresh = false
 			} else {
-				chatApp.ac.Refresh(value, int64(len(value)))
+				chatApp.ac.Refresh(value, chatApp.editor.CursorRuneOffset())
 			}
 			chatApp.host.RequestRender()
 		}
@@ -1537,7 +1537,7 @@ func (l *chatLayout) Update(msg core.Msg) core.Cmd {
 							newValue := popLastPathSegment(value)
 							l.app.editor.SetValue(newValue)
 							l.app.skipRefresh = false
-							l.ac.Refresh(newValue, int64(len(newValue)))
+							l.ac.Refresh(newValue, l.app.editor.CursorRuneOffset())
 						}
 						return nil
 					}
@@ -1584,10 +1584,25 @@ func (l *chatLayout) Update(msg core.Msg) core.Cmd {
 						l.app.onEditorQueue(l.app.editor.GetValue())
 						return nil
 					}
-				case "pageUp":
-					l.history.ScrollBy(-5)
-				case "pageDown":
-					l.history.ScrollBy(5)
+				case "pageup":
+					step := l.history.ViewportHeight() / 2
+					if step < 5 {
+						step = 5
+					}
+					l.history.ScrollBy(step)
+					return nil
+				case "pagedown":
+					step := l.history.ViewportHeight() / 2
+					if step < 5 {
+						step = 5
+					}
+					l.history.ScrollBy(-step)
+					return nil
+				case "end":
+					if l.history.Offset() > 0 && l.app.editor.GetValue() == "" {
+						l.history.FollowTail()
+						return nil
+					}
 				case "c", "insert":
 					if isCopyShortcut(k) {
 						if hasSelection(l) {
@@ -1680,7 +1695,11 @@ func (a *ChatApp) toolResultDetail(result string) string {
 		return ""
 	}
 	if len(result) > a.limits.ToolResultMaxBytes {
-		result = result[:a.limits.ToolResultMaxBytes] + "\n… (truncated)"
+		cut := a.limits.ToolResultMaxBytes
+		for cut > 0 && (result[cut]&0xc0) == 0x80 {
+			cut--
+		}
+		result = result[:cut] + "\n… (truncated)"
 	}
 	lines := strings.Split(result, "\n")
 	if len(lines) > a.limits.ToolResultMaxLines {

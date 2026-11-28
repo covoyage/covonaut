@@ -83,8 +83,6 @@ type ChatMessage struct {
 	// reply, e.g. "code · gpt-4.1 · 5.5s". Empty means no chip.
 	FooterChip string
 
-	// Internal: last delta dedup to suppress streaming repetition loops.
-	lastDelta string
 	// Internal: checkpoint render memo for streaming markdown. Mutated only
 	// under ChatHistory.mu (see renderMessage / mdLines).
 	mdCheckpoint *component.MarkdownState
@@ -251,6 +249,9 @@ type ChatHistory struct {
 	// when the cache was empty at JumpToAbsoluteLine time.
 	pendingJump int64
 	hasJump     bool
+
+	// Active search query highlighted in visible transcript rows.
+	searchQuery string
 
 	// Input rail (right-edge tick rail); see chat_rail.go.
 	rail railState
@@ -583,18 +584,9 @@ func (h *ChatHistory) AppendDeltaWithKind(id, delta, kind string) string {
 
 	h.mu.Lock()
 
-	// Suppress consecutive identical deltas (LLM streaming repetition loop).
-	for i := range h.messages {
-		if h.messages[i].ID == id && h.messages[i].lastDelta == delta {
-			h.mu.Unlock()
-			return id
-		}
-	}
-
 	if id != "" {
 		for i := range h.messages {
 			if h.messages[i].ID == id {
-				h.messages[i].lastDelta = delta
 				if kind == "thinking" {
 					if len(h.messages[i].ThinkingSegments) == 0 {
 						h.messages[i].ThinkingSegments = append(h.messages[i].ThinkingSegments, ThinkingSegment{})
@@ -827,7 +819,7 @@ func (h *ChatHistory) ScrollBy(n int64) {
 func (h *ChatHistory) scrollByLocked(n int64) {
 	total := h.cachedTotal
 	h.offset += n
-	if h.offset < 0 {
+	if h.offset <= 0 {
 		h.offset = 0
 		h.follow = true
 	} else {
@@ -838,6 +830,7 @@ func (h *ChatHistory) scrollByLocked(n int64) {
 			h.offset = total - h.maxRows
 		} else {
 			h.offset = 0
+			h.follow = true
 		}
 	}
 }
@@ -937,6 +930,70 @@ func (h *ChatHistory) RevealThroughMessage(msgIndex int) {
 	h.invalidate()
 }
 
+// SetSearchHighlight highlights case-insensitive occurrences of query in
+// visible transcript lines. Pass "" to clear.
+func (h *ChatHistory) SetSearchHighlight(query string) {
+	h.mu.Lock()
+	if h.searchQuery == query {
+		h.mu.Unlock()
+		return
+	}
+	h.searchQuery = query
+	h.mu.Unlock()
+	h.invalidate()
+}
+
+// JumpToMessageMatch reveals message msgIndex using the history's current
+// rendered width (falling back to fallbackWidth only if never rendered) and
+// jumps directly to the wrapped line inside that message containing query.
+func (h *ChatHistory) JumpToMessageMatch(msgIndex int, query string, fallbackWidth int64) {
+	h.mu.Lock()
+	h.revealUntil = msgIndex
+	contentW := h.cachedWidth
+	if contentW <= 0 {
+		if fallbackWidth <= 0 {
+			fallbackWidth = 80
+		}
+		contentW = fallbackWidth - 2*h.hMargin
+		if contentW < 1 {
+			contentW = 1
+		}
+		h.cachedWidth = contentW
+	}
+	h.rebuildLayoutLocked(contentW)
+	h.dirty = false
+	lowerQ := strings.ToLower(strings.TrimSpace(query))
+	target := int64(-1)
+	for i, r := range h.cachedMsgRanges {
+		if r.msgIndex != msgIndex || r.toolGroup {
+			continue
+		}
+		target = int64(r.startLine)
+		if lowerQ != "" && i < len(h.layoutLines) {
+			for lineIdx, ln := range h.layoutLines[i] {
+				if strings.Contains(strings.ToLower(core.StripAnsi(ln)), lowerQ) {
+					target = int64(r.startLine + lineIdx)
+					break
+				}
+			}
+		}
+		break
+	}
+	if target < 0 {
+		for _, r := range h.cachedMsgRanges {
+			if r.msgIndex == msgIndex {
+				target = int64(r.startLine)
+				break
+			}
+		}
+	}
+	if target >= 0 {
+		h.applyJumpLocked(target, h.cachedTotal)
+	}
+	h.mu.Unlock()
+	h.invalidate()
+}
+
 // MessageLineRange returns the cachedAll [start, end) range for message idx.
 func (h *ChatHistory) MessageLineRange(msgIndex int) (start, end int, ok bool) {
 	h.mu.Lock()
@@ -1010,6 +1067,9 @@ func (h *ChatHistory) Render(width int64) []string {
 		}
 	}
 	visible := h.assembleViewportLocked(start, end)
+	if h.searchQuery != "" {
+		applySearchHighlightLines(visible, h.searchQuery)
+	}
 	if h.selActive && !h.isSelectionEmptyLocked() {
 		h.applySelectionHighlightLocked(visible, contentW)
 	}
@@ -1095,6 +1155,56 @@ func (h *ChatHistory) stickyUserPromptLocked(maxRows, offset int64) string {
 	prefix := h.theme.DimStyle.Render("↑ ")
 	inner := core.TruncateToWidth(text, 80, "…")
 	return prefix + h.theme.DimStyle.Render(inner)
+}
+
+const searchHighlightStyle = "\x1b[48;5;220;38;5;16m"
+
+// applySearchHighlightLines highlights case-insensitive occurrences of query in
+// already-rendered ANSI lines without altering their visible width.
+func applySearchHighlightLines(lines []string, query string) {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return
+	}
+	needleRunes := []rune(needle)
+	nLen := len(needleRunes)
+	for i, line := range lines {
+		plain := core.StripAnsi(line)
+		if !strings.Contains(strings.ToLower(plain), needle) {
+			continue
+		}
+		plainRunes := []rune(plain)
+		lowerRunes := []rune(strings.ToLower(plain))
+		if len(plainRunes) != len(lowerRunes) {
+			continue
+		}
+		var b strings.Builder
+		pos := 0
+		for pos < len(plainRunes) {
+			if pos+nLen <= len(lowerRunes) && runesEqual(lowerRunes[pos:pos+nLen], needleRunes) {
+				b.WriteString(searchHighlightStyle)
+				b.WriteString(string(plainRunes[pos : pos+nLen]))
+				b.WriteString("\x1b[0m")
+				pos += nLen
+				continue
+			}
+			b.WriteRune(plainRunes[pos])
+			pos++
+		}
+		lines[i] = b.String()
+	}
+}
+
+func runesEqual(a, b []rune) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func fitHistoryLines(lines []string, width int64) []string {
@@ -1308,6 +1418,18 @@ func (h *ChatHistory) handleMouse(m core.MouseMsg) {
 			needInvalidate = true
 			break
 		}
+		// Clicking the "^ N more lines" scroll indicator jumps straight back to tail.
+		if h.isScrollIndicatorRowLocked(m.Row) {
+			h.offset = 0
+			h.follow = true
+			h.hasJump = false
+			h.selActive = false
+			h.selDragging = false
+			h.dirty = true
+			h.mu.Unlock()
+			h.invalidate()
+			return
+		}
 		// Left button press: check if clicking on thinking header to toggle collapse
 		absLine := h.viewportRowToAbsoluteLocked(m.Row)
 		if absLine < 0 {
@@ -1435,6 +1557,36 @@ func (h *ChatHistory) handleMouse(m core.MouseMsg) {
 	}
 }
 
+// headerRowsLocked reports how many non-selectable chrome rows Render prepends
+// above transcript content (0, 1, or 2: sticky prompt and/or scroll indicator),
+// plus the viewport row index of the scroll indicator (-1 if absent).
+func (h *ChatHistory) headerRowsLocked() (count int64, indicatorRow int64) {
+	indicatorRow = -1
+	total := h.cachedTotal
+	if h.maxRows <= 0 || total <= h.maxRows || h.follow || h.offset <= 0 {
+		return 0, -1
+	}
+	end := total - h.offset
+	if end > total {
+		end = total
+	}
+	hasIndicator := end < total
+	hasSticky := h.stickyUserPromptLocked(h.maxRows, h.offset) != ""
+	if hasSticky {
+		count++
+	}
+	if hasIndicator {
+		indicatorRow = count
+		count++
+	}
+	return count, indicatorRow
+}
+
+func (h *ChatHistory) isScrollIndicatorRowLocked(viewportRow int64) bool {
+	_, indicatorRow := h.headerRowsLocked()
+	return indicatorRow >= 0 && viewportRow == indicatorRow
+}
+
 // viewportRowToAbsoluteLocked converts a viewport-relative row to an absolute
 // line index in the virtual layout. Returns -1 if the row is out of range.
 func (h *ChatHistory) viewportRowToAbsoluteLocked(viewportRow int64) int64 {
@@ -1442,29 +1594,22 @@ func (h *ChatHistory) viewportRowToAbsoluteLocked(viewportRow int64) int64 {
 	if total == 0 || h.maxRows <= 0 || viewportRow < 0 {
 		return -1
 	}
+	// Clamp offset if it's now past the valid range (content shrank).
+	if total <= h.maxRows {
+		h.offset = 0
+	} else if h.offset > total-h.maxRows {
+		h.offset = total - h.maxRows
+	}
 	end := total - h.offset
 	start := end - h.maxRows
 	if start < 0 {
 		start = 0
 	}
-	// Clamp offset if it's now past the valid range (content shrank).
-	if total <= h.maxRows {
-		h.offset = 0
-		start = 0
-	} else if h.offset > total-h.maxRows {
-		h.offset = total - h.maxRows
-		start = h.offset
-	}
-	// When the scrollback is scrolled up (!follow, offset > 0), Render inserts
-	// a "^ N more lines" indicator row at viewport position 0 and drops the
-	// last visible line. The indicator is not selectable — skip past it so
-	// mouse rows map to the content actually displayed beneath it. Without
-	// this adjustment every selection is off by one (clicking the first
-	// content line selects the second, etc.).
-	if !h.follow && h.offset > 0 {
-		viewportRow--
+	headerCount, _ := h.headerRowsLocked()
+	if headerCount > 0 {
+		viewportRow -= headerCount
 		if viewportRow < 0 {
-			return -1 // click landed on the indicator row itself
+			return -1 // click landed on sticky prompt or indicator chrome row
 		}
 	}
 	absIdx := start + viewportRow

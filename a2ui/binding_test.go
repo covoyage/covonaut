@@ -112,3 +112,65 @@ func TestEnvelopesToCustomEventsBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestA2AV1AndBidirectionalClientMessageBindings(t *testing.T) {
+	envs := NewSurface("profile", BasicCatalogID).
+		Add(Column("root", "t"), Text("t", "Ada")).
+		Data("/name", "Ada").
+		Build()
+
+	v1Msg, err := EnvelopesToV1Message("msg-1", "ROLE_AGENT", envs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Msg.Parts = append(v1Msg.Parts, a2a.NewV1TextPart("plain text ignored"))
+	decoded, err := V1MessageEnvelopes(v1Msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != len(envs) {
+		t.Fatalf("decoded %d v1 envelopes, want %d", len(decoded), len(envs))
+	}
+
+	// ClientMessage round-trip over A2A legacy, A2A V1, and AG-UI custom event.
+	action := ClientMessage{Action: NewClientAction("submit", "profile", "btn-1", map[string]any{"ok": true})}
+	legacyPart, err := ClientMessageToDataPart(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLegacy, ok, err := DataPartToClientMessage(legacyPart)
+	if err != nil || !ok || gotLegacy.Action == nil || gotLegacy.Action.Name != "submit" {
+		t.Fatalf("legacy client message round-trip failed: (%+v, %v, %v)", gotLegacy, ok, err)
+	}
+
+	v1Part, err := ClientMessageToV1Part(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotV1, ok, err := V1PartToClientMessage(v1Part)
+	if err != nil || !ok || gotV1.Action == nil || gotV1.Action.SourceComponentID != "btn-1" {
+		t.Fatalf("v1 client message round-trip failed: (%+v, %v, %v)", gotV1, ok, err)
+	}
+
+	agEv, err := ClientMessageToCustomEvent(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAG, ok, err := CustomEventToClientMessage(agEv)
+	if err != nil || !ok || gotAG.Action == nil || gotAG.Action.SurfaceID != "profile" {
+		t.Fatalf("agui client message round-trip failed: (%+v, %v, %v)", gotAG, ok, err)
+	}
+
+	// Metadata capability & data-model helpers round-trip cleanly.
+	meta := SetClientCapabilitiesMetadata(nil, ClientCapabilities{SupportedCatalogIDs: []string{BasicCatalogID}})
+	meta = SetClientDataModelMetadata(meta, ClientDataModelPayload{Surfaces: map[string]any{"profile": map[string]any{"name": "Ada"}}})
+	caps, ok, err := ClientCapabilitiesFromMetadata(meta)
+	if err != nil || !ok || len(caps.SupportedCatalogIDs) != 1 || caps.SupportedCatalogIDs[0] != BasicCatalogID {
+		t.Fatalf("client capabilities metadata round-trip failed: (%+v, %v, %v)", caps, ok, err)
+	}
+	dm, ok, err := ClientDataModelFromMetadata(meta)
+	if err != nil || !ok || dm.Surfaces["profile"] == nil {
+		t.Fatalf("client data model metadata round-trip failed: (%+v, %v, %v)", dm, ok, err)
+	}
+}
+

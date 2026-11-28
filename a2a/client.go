@@ -266,6 +266,9 @@ func (c *V1Client) GetTask(ctx context.Context, req V1GetTaskRequest) (*V1Task, 
 }
 
 func (c *V1Client) ListTasks(ctx context.Context, req V1ListTasksRequest) (*V1ListTasksResponse, error) {
+	if c.client.rest {
+		return c.restListTasks(ctx, req)
+	}
 	var result V1ListTasksResponse
 	if err := c.call(ctx, "ListTasks", req, &result); err != nil {
 		return nil, err
@@ -310,6 +313,9 @@ func (c *V1Client) CreateTaskPushNotificationConfig(ctx context.Context, config 
 }
 
 func (c *V1Client) GetTaskPushNotificationConfig(ctx context.Context, ref V1PushConfigRef) (*V1TaskPushNotificationConfig, error) {
+	if c.client.rest {
+		return c.restGetPushConfig(ctx, ref)
+	}
 	var result V1TaskPushNotificationConfig
 	if err := c.call(ctx, "GetTaskPushNotificationConfig", ref, &result); err != nil {
 		return nil, err
@@ -318,6 +324,9 @@ func (c *V1Client) GetTaskPushNotificationConfig(ctx context.Context, ref V1Push
 }
 
 func (c *V1Client) ListTaskPushNotificationConfigs(ctx context.Context, req V1ListPushConfigsRequest) (*V1ListPushConfigsResponse, error) {
+	if c.client.rest {
+		return c.restListPushConfigs(ctx, req)
+	}
 	var result V1ListPushConfigsResponse
 	if err := c.call(ctx, "ListTaskPushNotificationConfigs", req, &result); err != nil {
 		return nil, err
@@ -326,11 +335,17 @@ func (c *V1Client) ListTaskPushNotificationConfigs(ctx context.Context, req V1Li
 }
 
 func (c *V1Client) DeleteTaskPushNotificationConfig(ctx context.Context, ref V1PushConfigRef) error {
+	if c.client.rest {
+		return c.restDeletePushConfig(ctx, ref)
+	}
 	var result map[string]any
 	return c.call(ctx, "DeleteTaskPushNotificationConfig", ref, &result)
 }
 
 func (c *V1Client) GetExtendedAgentCard(ctx context.Context) (*V1AgentCard, error) {
+	if c.client.rest {
+		return c.restGetExtendedAgentCard(ctx)
+	}
 	var result V1AgentCard
 	if err := c.call(ctx, "GetExtendedAgentCard", map[string]any{}, &result); err != nil {
 		return nil, err

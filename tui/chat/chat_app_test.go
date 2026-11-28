@@ -695,6 +695,63 @@ func TestEscapeInterruptsWhenMainRunning(t *testing.T) {
 	}
 }
 
+func TestPageUpPageDownAndEndScrollHistory(t *testing.T) {
+	app, _ := newTestChatApp(t, ChatAppConfig{})
+	for i := 0; i < 30; i++ {
+		app.History().Append(ChatMessage{Role: RoleSystem, Text: "line"})
+	}
+	app.History().SetMaxRows(10)
+	_ = app.History().Render(60)
+
+	// PageUp must scroll UP (increase offset from bottom).
+	app.layout.Update(core.KeyMsg{Data: "\x1b[5~"})
+	upOffset := app.History().Offset()
+	if upOffset < 5 {
+		t.Fatalf("PageUp did not scroll history up: offset=%d", upOffset)
+	}
+
+	// PageDown must scroll DOWN (decrease offset toward bottom).
+	app.layout.Update(core.KeyMsg{Data: "\x1b[6~"})
+	if downOffset := app.History().Offset(); downOffset >= upOffset {
+		t.Fatalf("PageDown did not scroll history down: before=%d after=%d", upOffset, downOffset)
+	}
+
+	// Scroll up again and press End on empty editor -> FollowTail (offset == 0).
+	app.layout.Update(core.KeyMsg{Data: "\x1b[5~"})
+	if app.History().Offset() == 0 {
+		t.Fatal("expected non-zero offset before End test")
+	}
+	app.layout.Update(core.KeyMsg{Data: "\x1b[F"})
+	if got := app.History().Offset(); got != 0 {
+		t.Fatalf("End on empty editor should follow tail, got offset=%d", got)
+	}
+}
+
+func TestAutocompleteActivatesAfterCJKTextAndToolDetailTruncatesValidUTF8(t *testing.T) {
+	app, _ := newTestChatApp(t, ChatAppConfig{
+		Providers: []core.AutocompleteProvider{
+			&component.StaticProvider{
+				TriggerStr: "@",
+				Suggestions: []core.Suggestion{
+					{Label: "@file", InsertText: "@file:"},
+				},
+			},
+		},
+		Limits: DisplayLimits{ToolResultMaxBytes: 7, ToolResultMaxLines: 100},
+	})
+	app.Editor().SetFocused(true)
+	app.Editor().SetValue("帮我看下 @fi")
+	if app.ac == nil || !app.ac.Active() {
+		t.Fatal("autocomplete failed to activate after CJK characters")
+	}
+
+	// Tool detail truncation must never split a multi-byte UTF-8 rune.
+	truncated := app.toolResultDetail("你好世界测试")
+	if !strings.HasPrefix(truncated, "你好\n") {
+		t.Fatalf("toolResultDetail split UTF-8 rune: %q", truncated)
+	}
+}
+
 // TestChatLayoutRenderTopLayer 验证布局层的 TopLayer 委派：rail 图层与
 // Render 输出按行对齐，history 区块之外保持空白。
 func TestChatLayoutRenderTopLayer(t *testing.T) {

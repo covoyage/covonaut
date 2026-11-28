@@ -141,7 +141,7 @@ func WithMouse(mode string) TUIOption {
 // TUI is the top-level differential renderer.
 // fullRepaintInterval bounds how long a differential-render desync can
 // survive before the next frame forces a full repaint.
-const fullRepaintInterval = 3 * time.Second
+const fullRepaintInterval = 30 * time.Second
 
 type TUI struct {
 	term    terminal.Terminal
@@ -167,6 +167,11 @@ type TUI struct {
 	outMu       sync.Mutex
 	altScreenOn bool
 	mouseMode   string
+
+	// suspendMu serializes RunSuspended calls; suspended suppresses frame
+	// writes while an external full-screen program owns the terminal.
+	suspendMu sync.Mutex
+	suspended atomic.Bool
 
 	// liveRows is the height of the bottom-pinned scroll region in
 	// scrollback mode. Content written via WriteNativeScrollback scrolls up
@@ -393,6 +398,77 @@ func (t *TUI) Stop() error {
 	return stopErr
 }
 
+// RunSuspended temporarily restores the terminal to cooked mode, stops the
+// TUI's stdin reader and mouse/alt-screen modes, executes fn (for example an
+// external $EDITOR process), and then resumes the TUI with a full repaint.
+func (t *TUI) RunSuspended(fn func() error) error {
+	if fn == nil {
+		return nil
+	}
+	t.suspendMu.Lock()
+	defer t.suspendMu.Unlock()
+
+	t.mu.Lock()
+	running := t.started && !t.stopped.Load()
+	t.mu.Unlock()
+	if !running {
+		return fn()
+	}
+
+	t.suspended.Store(true)
+	t.outMu.Lock()
+	prevMouse := t.mouseMode
+	prevAlt := t.altScreenOn
+	t.outMu.Unlock()
+
+	t.disableMouse()
+	if prevAlt {
+		t.term.PopKittyKeyboard()
+		_, _ = t.term.Write([]byte("\x1b[?1049l"))
+		t.outMu.Lock()
+		t.altScreenOn = false
+		t.outMu.Unlock()
+	} else if t.options.Scrollback {
+		_, _ = t.term.Write([]byte("\x1b[r"))
+	}
+	_ = t.term.Stop()
+	t.stdin.Reset()
+
+	runErr := fn()
+
+	if t.stopped.Load() {
+		t.suspended.Store(false)
+		return runErr
+	}
+	if startErr := t.term.Start(t.onTerminalInput, t.onTerminalResize); startErr != nil {
+		t.suspended.Store(false)
+		if runErr != nil {
+			return runErr
+		}
+		return startErr
+	}
+	if prevAlt {
+		_, _ = t.term.Write([]byte("\x1b[?1049h"))
+		t.outMu.Lock()
+		t.altScreenOn = true
+		t.outMu.Unlock()
+		t.term.PushKittyKeyboard()
+	}
+	if prevMouse != "" && prevMouse != "off" {
+		t.enableMouse(prevMouse)
+	}
+	t.mu.Lock()
+	t.firstFrame = true
+	t.prevFrame = nil
+	t.mu.Unlock()
+	t.suspended.Store(false)
+
+	cols, rows := t.term.Size()
+	t.SendMsg(core.WindowSizeMsg{Width: cols, Height: rows})
+	t.RequestRender()
+	return runErr
+}
+
 // Quit is an alias for Stop that returns no error. Useful for Ctrl+C handlers.
 func (t *TUI) Quit() { _ = t.Stop() }
 
@@ -576,8 +652,23 @@ func (t *TUI) eventLoop() {
 		}
 	}()
 
-	ticker := time.NewTicker(t.options.TickInterval)
-	defer ticker.Stop()
+	// On-demand coalescing timer: armed only when a render is deferred to
+	// respect TickInterval, so an idle TUI performs zero background wakeups.
+	var frameTimer *time.Timer
+	var frameCh <-chan time.Time
+	var lastRender time.Time
+	stopFrameTimer := func() {
+		if frameTimer != nil {
+			if !frameTimer.Stop() {
+				select {
+				case <-frameTimer.C:
+				default:
+				}
+			}
+			frameCh = nil
+		}
+	}
+	defer stopFrameTimer()
 
 	for {
 		// Phase 1 — input priority. Drain every buffered input event first.
@@ -586,7 +677,7 @@ func (t *TUI) eventLoop() {
 		// The batch cap guarantees the loop can't be monopolised forever.
 		t.drainInputBatch(inputDrainBatchMax)
 
-		// Phase 2 — block until work arrives.
+		// Phase 2 — block until work arrives (or coalesced frame timer fires).
 		inputArrived := false
 		select {
 		case <-t.doneCh:
@@ -597,7 +688,8 @@ func (t *TUI) eventLoop() {
 		case msg := <-t.msgCh:
 			t.processMsg(msg)
 		case <-t.tickCh:
-		case <-ticker.C:
+		case <-frameCh:
+			frameCh = nil
 		}
 
 		// Phase 3 — coalescing. When the last select did not deliver input,
@@ -614,11 +706,27 @@ func (t *TUI) eventLoop() {
 		if t.stdin != nil {
 			t.stdin.FlushEsc()
 		}
-		if atomic.SwapInt64(&t.renderRequested, 0) == 0 {
+		if atomic.LoadInt64(&t.renderRequested) == 0 {
 			t.maybeProbeCursor()
 			continue
 		}
+		if !lastRender.IsZero() && t.options.TickInterval > 0 {
+			if remaining := t.options.TickInterval - time.Since(lastRender); remaining > 0 {
+				if frameCh == nil {
+					if frameTimer == nil {
+						frameTimer = time.NewTimer(remaining)
+					} else {
+						frameTimer.Reset(remaining)
+					}
+					frameCh = frameTimer.C
+				}
+				continue
+			}
+		}
+		atomic.StoreInt64(&t.renderRequested, 0)
+		stopFrameTimer()
 		t.renderFrame()
+		lastRender = time.Now()
 		t.maybeProbeCursor()
 	}
 }
@@ -859,6 +967,9 @@ func (t *TUI) SendMsg(msg core.Msg) {
 }
 
 func (t *TUI) renderFrame() {
+	if t.suspended.Load() {
+		return
+	}
 	cols, _ := t.term.Size()
 	if cols <= 0 {
 		cols = 80

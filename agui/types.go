@@ -28,6 +28,8 @@ const (
 	EventStateSnapshot              EventType = "STATE_SNAPSHOT"
 	EventStateDelta                 EventType = "STATE_DELTA"
 	EventMessagesSnapshot           EventType = "MESSAGES_SNAPSHOT"
+	EventActivitySnapshot           EventType = "ACTIVITY_SNAPSHOT"
+	EventActivityDelta              EventType = "ACTIVITY_DELTA"
 	EventCustom                     EventType = "CUSTOM"
 	EventRaw                        EventType = "RAW"
 )
@@ -200,14 +202,31 @@ type StateSnapshotEvent struct {
 
 type StateDeltaEvent struct {
 	BaseEvent
-	Delta []jsonPatchOp `json:"delta"`
+	Delta []JSONPatchOp `json:"delta"`
 }
 
-type jsonPatchOp struct {
+type ActivitySnapshotEvent struct {
+	BaseEvent
+	MessageID    string `json:"messageId"`
+	ActivityType string `json:"activityType"`
+	Content      any    `json:"content"`
+	Replace      bool   `json:"replace,omitempty"`
+}
+
+type ActivityDeltaEvent struct {
+	BaseEvent
+	MessageID    string        `json:"messageId"`
+	ActivityType string        `json:"activityType"`
+	Patch        []JSONPatchOp `json:"patch"`
+}
+
+type JSONPatchOp struct {
 	Op    string `json:"op"`
 	Path  string `json:"path"`
 	Value any    `json:"value,omitempty"`
 }
+
+type jsonPatchOp = JSONPatchOp
 
 type CustomEvent struct {
 	BaseEvent

@@ -300,6 +300,26 @@ func (e *Editor) GhostText() string {
 	return e.ghostText
 }
 
+// CursorRuneOffset returns the cursor's 0-based rune offset in GetValue().
+func (e *Editor) CursorRuneOffset() int64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var offset int64
+	for r := int64(0); r < e.row && int(r) < len(e.lines); r++ {
+		offset += int64(len([]rune(e.expandLineLocked(e.lines[r])))) + 1 // +1 for '\n'
+	}
+	if int(e.row) < len(e.lines) {
+		col := e.col
+		if col > int64(len(e.lines[e.row])) {
+			col = int64(len(e.lines[e.row]))
+		}
+		if col > 0 {
+			offset += int64(len([]rune(e.expandLineLocked(e.lines[e.row][:col]))))
+		}
+	}
+	return offset
+}
+
 // GetValue returns the current buffer as a string.
 func (e *Editor) GetValue() string {
 	e.mu.RLock()
@@ -474,6 +494,51 @@ func (e *Editor) clearMouseSelectionLocked() {
 	e.selDragging = false
 }
 
+// deleteMouseSelectionLocked removes the active mouse-drag selection range,
+// places the cursor at the start of the removed range, and reports whether
+// anything was deleted. Must be called with e.mu held.
+func (e *Editor) deleteMouseSelectionLocked() bool {
+	start, end, ok := e.normalizedSelectionLocked()
+	e.clearMouseSelectionLocked()
+	if !ok {
+		return false
+	}
+	if start.row < 0 {
+		start.row = 0
+	}
+	if end.row >= int64(len(e.lines)) {
+		end.row = int64(len(e.lines) - 1)
+	}
+	if start.row > end.row {
+		return false
+	}
+	firstLine := e.lines[start.row]
+	lastLine := e.lines[end.row]
+	if start.col < 0 {
+		start.col = 0
+	}
+	if start.col > int64(len(firstLine)) {
+		start.col = int64(len(firstLine))
+	}
+	if end.col < 0 {
+		end.col = 0
+	}
+	if end.col > int64(len(lastLine)) {
+		end.col = int64(len(lastLine))
+	}
+	merged := make([]rune, 0, start.col+int64(len(lastLine))-end.col)
+	merged = append(merged, firstLine[:start.col]...)
+	merged = append(merged, lastLine[end.col:]...)
+	newLines := make([][]rune, 0, len(e.lines)-int(end.row-start.row))
+	newLines = append(newLines, e.lines[:start.row]...)
+	newLines = append(newLines, merged)
+	newLines = append(newLines, e.lines[end.row+1:]...)
+	e.lines = newLines
+	e.row = start.row
+	e.col = start.col
+	return true
+}
+
 // handleMouse implements click-drag text selection, mirroring ChatHistory's
 // selection model but scoped to the editor's own buffer. This is purely an
 // in-app mechanism layered on top of received MouseMsg events — it never
@@ -489,6 +554,9 @@ func (e *Editor) handleMouse(m core.MouseMsg) {
 		if !ok {
 			return
 		}
+		e.row = row
+		e.col = col
+		e.ghostText = ""
 		e.allSelected = false
 		e.selDragging = true
 		e.selActive = true
@@ -749,25 +817,19 @@ func (e *Editor) Render(width int64) []string {
 
 		body := core.PadToWidth(bodyText, innerW)
 		if int64(idx) == cursorV {
-			body = core.InsertMarker(body, cursorCol)
 			// Append ghost text (inline completion preview) as dimmed text
-			// after the cursor, only on the first segment of the cursor row.
+			// after the cursor, only on the first segment of the cursor row,
+			// without expanding body beyond innerW.
 			if e.ghostText != "" && v.hardRow == e.ghostRow && v.isFirstSeg {
-				ghostRunes := []rune(e.ghostText)
-				// Truncate ge.cellWidthLocked width
-				usedCells := core.CellWidthOfRunes(e.lines[e.row], 0, e.col)
+				usedCells := e.cellWidthLocked(e.lines[e.row], v.colOffset, e.col)
 				remaining := innerW - usedCells
-				if remaining > 0 && int64(len(ghostRunes)) > 0 {
+				if remaining > 0 {
 					ghostDisplay := core.TruncateToWidth(e.ghostText, remaining, "")
 					ghostStyled := theme.CurrentPalette().Dim.Render(ghostDisplay)
-					// Insert ghost after cursor marker
-					markerIdx := strings.Index(body, core.CURSOR_MARKER)
-					if markerIdx >= 0 {
-						markerEnd := markerIdx + len(core.CURSOR_MARKER)
-						body = body[:markerEnd] + ghostStyled + body[markerEnd:]
-					}
+					body = core.PadToWidth(bodyText+ghostStyled, innerW)
 				}
 			}
+			body = core.InsertMarker(body, cursorCol)
 		}
 		line := pad + promptFn(prompt) + body
 		out = append(out, core.PadToWidth(line, width))
@@ -901,8 +963,12 @@ func (e *Editor) insertPastedText(s string) {
 	}
 	e.mu.Lock()
 	e.ghostText = ""
-	e.clearMouseSelectionLocked()
 	e.pushSnapshotLocked()
+	if e.allSelected {
+		e.clearSelectionContentLocked()
+	} else {
+		e.deleteMouseSelectionLocked()
+	}
 	e.insertStringLocked(s)
 	e.lastKill = false
 	fn := e.onChange
@@ -1003,7 +1069,8 @@ func (e *Editor) processKeys(data string) {
 		case km.Matches(raw, "tui.editor.undo"):
 			e.ghostText = ""
 			e.undo()
-		case km.Matches(raw, "ctrl+shift+z"), km.Matches(raw, "ctrl+y"):
+		case km.Matches(raw, "tui.editor.redo"):
+			e.ghostText = ""
 			e.ghostText = ""
 			e.redo()
 		default:
@@ -1189,10 +1256,11 @@ func (e *Editor) vimDeleteLine() {
 
 func (e *Editor) insertRune(r rune) {
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
+	} else {
+		e.deleteMouseSelectionLocked()
 	}
 	if r == '\n' {
 		cur := e.lines[e.row]
@@ -1291,7 +1359,12 @@ func (e *Editor) moveWord(delta int64) {
 func (e *Editor) deleteBackward() {
 	e.burst.reset()
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
+	_, _, hasSel := e.normalizedSelectionLocked()
+	if !e.allSelected && !hasSel && e.col == 0 && e.row == 0 {
+		e.clearMouseSelectionLocked()
+		e.mu.Unlock()
+		return
+	}
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
@@ -1303,11 +1376,17 @@ func (e *Editor) deleteBackward() {
 		}
 		return
 	}
-	if e.col == 0 {
-		if e.row == 0 {
-			e.mu.Unlock()
-			return
+	if e.deleteMouseSelectionLocked() {
+		fn := e.onChange
+		v := e.valueLocked()
+		e.lastKill = false
+		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
 		}
+		return
+	}
+	if e.col == 0 {
 		prev := e.lines[e.row-1]
 		cur := e.lines[e.row]
 		e.col = int64(len(prev))
@@ -1332,7 +1411,13 @@ func (e *Editor) deleteBackward() {
 func (e *Editor) deleteForward() {
 	e.burst.reset()
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
+	_, _, hasSel := e.normalizedSelectionLocked()
+	cur := e.lines[e.row]
+	if !e.allSelected && !hasSel && e.col >= int64(len(cur)) && e.row >= int64(len(e.lines)-1) {
+		e.clearMouseSelectionLocked()
+		e.mu.Unlock()
+		return
+	}
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
@@ -1344,12 +1429,17 @@ func (e *Editor) deleteForward() {
 		}
 		return
 	}
-	cur := e.lines[e.row]
-	if e.col >= int64(len(cur)) {
-		if e.row >= int64(len(e.lines)-1) {
-			e.mu.Unlock()
-			return
+	if e.deleteMouseSelectionLocked() {
+		fn := e.onChange
+		v := e.valueLocked()
+		e.lastKill = false
+		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
 		}
+		return
+	}
+	if e.col >= int64(len(cur)) {
 		next := e.lines[e.row+1]
 		e.lines[e.row] = append(cur, next...)
 		e.lines = append(e.lines[:e.row+1], e.lines[e.row+2:]...)
@@ -1368,7 +1458,12 @@ func (e *Editor) deleteForward() {
 
 func (e *Editor) deleteWordBackward() {
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
+	_, _, hasSel := e.normalizedSelectionLocked()
+	if !e.allSelected && !hasSel && e.col == 0 && e.row == 0 {
+		e.clearMouseSelectionLocked()
+		e.mu.Unlock()
+		return
+	}
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
@@ -1380,18 +1475,28 @@ func (e *Editor) deleteWordBackward() {
 		}
 		return
 	}
-	if e.col == 0 {
-		if e.row == 0 {
-			e.mu.Unlock()
-			return
+	if e.deleteMouseSelectionLocked() {
+		fn := e.onChange
+		v := e.valueLocked()
+		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
 		}
+		return
+	}
+	if e.col == 0 {
 		prev := e.lines[e.row-1]
 		cur := e.lines[e.row]
 		e.col = int64(len(prev))
 		e.lines[e.row-1] = append(prev, cur...)
 		e.lines = append(e.lines[:e.row], e.lines[e.row+1:]...)
 		e.row--
+		fn := e.onChange
+		v := e.valueLocked()
 		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
+		}
 		return
 	}
 	start := core.FindWordBoundaryLeft(e.lines[e.row], e.col)
@@ -1409,7 +1514,13 @@ func (e *Editor) deleteWordBackward() {
 
 func (e *Editor) deleteWordForward() {
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
+	_, _, hasSel := e.normalizedSelectionLocked()
+	cur := e.lines[e.row]
+	if !e.allSelected && !hasSel && e.col >= int64(len(cur)) && e.row >= int64(len(e.lines)-1) {
+		e.clearMouseSelectionLocked()
+		e.mu.Unlock()
+		return
+	}
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
@@ -1421,16 +1532,25 @@ func (e *Editor) deleteWordForward() {
 		}
 		return
 	}
-	cur := e.lines[e.row]
-	if e.col >= int64(len(cur)) {
-		if e.row >= int64(len(e.lines)-1) {
-			e.mu.Unlock()
-			return
+	if e.deleteMouseSelectionLocked() {
+		fn := e.onChange
+		v := e.valueLocked()
+		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
 		}
+		return
+	}
+	if e.col >= int64(len(cur)) {
 		next := e.lines[e.row+1]
 		e.lines[e.row] = append(cur, next...)
 		e.lines = append(e.lines[:e.row+1], e.lines[e.row+2:]...)
+		fn := e.onChange
+		v := e.valueLocked()
 		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
+		}
 		return
 	}
 	end := core.FindWordBoundaryRight(cur, e.col)
@@ -1447,7 +1567,13 @@ func (e *Editor) deleteWordForward() {
 
 func (e *Editor) deleteToLineStart() {
 	e.mu.Lock()
-	e.clearMouseSelectionLocked()
+	_, _, hasSel := e.normalizedSelectionLocked()
+	cur := e.lines[e.row]
+	if !e.allSelected && !hasSel && e.col == 0 {
+		e.clearMouseSelectionLocked()
+		e.mu.Unlock()
+		return
+	}
 	e.pushSnapshotLocked()
 	if e.allSelected {
 		e.clearSelectionContentLocked()
@@ -1459,9 +1585,13 @@ func (e *Editor) deleteToLineStart() {
 		}
 		return
 	}
-	cur := e.lines[e.row]
-	if e.col == 0 {
+	if e.deleteMouseSelectionLocked() {
+		fn := e.onChange
+		v := e.valueLocked()
 		e.mu.Unlock()
+		if fn != nil {
+			fn(v)
+		}
 		return
 	}
 	killed := string(cur[:e.col])

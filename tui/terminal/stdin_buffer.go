@@ -122,29 +122,44 @@ func (b *StdinBuffer) OnMouse(fn func(msg core.MouseMsg)) {
 	b.mu.Unlock()
 }
 
-// Feed appends raw bytes and drains any complete events.
+type stdinEventKind int
+
+const (
+	stdinEventKey stdinEventKind = iota
+	stdinEventPaste
+	stdinEventMouse
+)
+
+type stdinEvent struct {
+	kind  stdinEventKind
+	text  string
+	mouse core.MouseMsg
+}
+
+// Feed appends raw bytes and drains any complete events in exact arrival order.
 func (b *StdinBuffer) Feed(data []byte) {
 	b.mu.Lock()
 	b.buf = append(b.buf, data...)
-	keys, pastes, mice := b.drainLocked()
+	events := b.drainLocked()
 	onKey := b.onKey
 	onPaste := b.onPaste
 	onMouse := b.onMouse
 	b.mu.Unlock()
 
-	for _, p := range pastes {
-		if onPaste != nil {
-			onPaste(p)
-		}
-	}
-	for _, m := range mice {
-		if onMouse != nil {
-			onMouse(m)
-		}
-	}
-	for _, k := range keys {
-		if onKey != nil {
-			onKey(k)
+	for _, ev := range events {
+		switch ev.kind {
+		case stdinEventPaste:
+			if onPaste != nil {
+				onPaste(ev.text)
+			}
+		case stdinEventMouse:
+			if onMouse != nil {
+				onMouse(ev.mouse)
+			}
+		case stdinEventKey:
+			if onKey != nil {
+				onKey(ev.text)
+			}
 		}
 	}
 }
@@ -208,9 +223,9 @@ func (b *StdinBuffer) Reset() {
 	b.mu.Unlock()
 }
 
-// drainLocked walks the buffer and returns completed events. It mutates
-// b.buf to keep only the incomplete tail.
-func (b *StdinBuffer) drainLocked() (keys []string, pastes []string, mice []core.MouseMsg) {
+// drainLocked walks the buffer and returns completed events in arrival order.
+// It mutates b.buf to keep only the incomplete tail.
+func (b *StdinBuffer) drainLocked() (events []stdinEvent) {
 	const (
 		pasteStart = "\x1b[200~"
 		pasteEnd   = "\x1b[201~"
@@ -236,7 +251,7 @@ func (b *StdinBuffer) drainLocked() (keys []string, pastes []string, mice []core
 				return
 			}
 			b.appendPaste(b.buf[:idx])
-			pastes = append(pastes, b.pasteBuf.String())
+			events = append(events, stdinEvent{kind: stdinEventPaste, text: b.pasteBuf.String()})
 			b.pasteBuf.Reset()
 			b.pasteBytes = 0
 			b.inPaste = false
@@ -244,8 +259,11 @@ func (b *StdinBuffer) drainLocked() (keys []string, pastes []string, mice []core
 			continue
 		}
 
-		// X11-style mouse: \x1b[MCbCxCy (3 bytes after [M)
-		if len(b.buf) >= 6 && b.buf[0] == 0x1B && b.buf[1] == '[' && b.buf[2] == 'M' {
+		// X11-style mouse at buffer head: \x1b[MCbCxCy (3 bytes after [M)
+		if len(b.buf) >= 3 && b.buf[0] == 0x1B && b.buf[1] == '[' && b.buf[2] == 'M' {
+			if len(b.buf) < 6 {
+				return
+			}
 			cb := int(b.buf[3]) - 32
 			cx := int(b.buf[4]) - 32
 			cy := int(b.buf[5]) - 32
@@ -255,13 +273,13 @@ func (b *StdinBuffer) drainLocked() (keys []string, pastes []string, mice []core
 			if cy < 1 {
 				cy = 1
 			}
-			mice = append(mice, parseX11Mouse(cb, int64(cx), int64(cy)))
+			events = append(events, stdinEvent{kind: stdinEventMouse, mouse: parseX11Mouse(cb, int64(cx), int64(cy))})
 			b.buf = append(b.buf[:0], b.buf[6:]...)
 			continue
 		}
 
-		// SGR-style mouse: \x1b[<Cb;Cx;CyM or \x1b[<Cb;Cx;Cym
-		if len(b.buf) >= 6 && b.buf[0] == 0x1B && b.buf[1] == '[' && b.buf[2] == '<' {
+		// SGR-style mouse at buffer head: \x1b[<Cb;Cx;CyM or \x1b[<Cb;Cx;Cym
+		if len(b.buf) >= 3 && b.buf[0] == 0x1B && b.buf[1] == '[' && b.buf[2] == '<' {
 			end := indexByteFrom(b.buf, 3, 'M', 'm')
 			if end < 0 {
 				if len(b.buf) > 64 {
@@ -270,29 +288,42 @@ func (b *StdinBuffer) drainLocked() (keys []string, pastes []string, mice []core
 				return
 			}
 			seq := string(b.buf[3 : end+1]) // include terminating M/m
-			m, ok := parseSGRMouse(seq)
-			if ok {
-				mice = append(mice, m)
+			if m, ok := parseSGRMouse(seq); ok {
+				events = append(events, stdinEvent{kind: stdinEventMouse, mouse: m})
 			}
 			b.buf = append(b.buf[:0], b.buf[end+1:]...)
 			continue
 		}
 
-		// Look for next paste-start; anything before is key data.
-		idx := indexBytes(b.buf, []byte(pasteStart))
-		if idx >= 0 {
-			if idx > 0 {
-				chunks := splitInputIntoEvents(string(b.buf[:idx]))
-				keys = append(keys, chunks...)
-			}
-			b.buf = append(b.buf[:0], b.buf[idx+len(pasteStart):]...)
+		// Bracketed paste start at buffer head.
+		if len(b.buf) >= len(pasteStart) && string(b.buf[:len(pasteStart)]) == pasteStart {
+			b.buf = append(b.buf[:0], b.buf[len(pasteStart):]...)
 			b.inPaste = true
 			continue
 		}
 
-		// No paste start in view — drain any fully-formed events, keep tail.
+		// Find the earliest special sequence boundary (paste start or mouse) so
+		// leading keys are emitted first in arrival order without swallowing
+		// a trailing mouse sequence as raw keys.
+		specialIdx := -1
+		for _, marker := range [][]byte{[]byte(pasteStart), []byte("\x1b[M"), []byte("\x1b[<")} {
+			if idx := indexBytes(b.buf, marker); idx > 0 && (specialIdx < 0 || idx < specialIdx) {
+				specialIdx = idx
+			}
+		}
+		if specialIdx > 0 {
+			for _, k := range splitInputIntoEvents(string(b.buf[:specialIdx])) {
+				events = append(events, stdinEvent{kind: stdinEventKey, text: k})
+			}
+			b.buf = append(b.buf[:0], b.buf[specialIdx:]...)
+			continue
+		}
+
+		// No special boundary in view — drain any fully-formed key events, keep tail.
 		consumed, chunks := consumeKeyEvents(b.buf)
-		keys = append(keys, chunks...)
+		for _, k := range chunks {
+			events = append(events, stdinEvent{kind: stdinEventKey, text: k})
+		}
 		if consumed == 0 {
 			return
 		}

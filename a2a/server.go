@@ -473,14 +473,25 @@ func validateSkillParameters(params map[string]any, skillIndex int) error {
 	return nil
 }
 
-// Handler returns an http.Handler with all A2A routes.
+// Handler returns an http.Handler with all A2A routes (JSON-RPC, HTTP+JSON REST, WebSocket).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/agent-card.json", s.handleAgentCardV1)
 	mux.HandleFunc("/.well-known/agent.json", s.handleAgentCard)
-	mux.HandleFunc("/", s.handleJSONRPC)
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/ws", s.handleWebSocket)
+	// A2A 1.0 HTTP+JSON REST routes
+	mux.HandleFunc("POST /rest/message:send", s.handleRESTSendMessage)
+	mux.HandleFunc("POST /rest/message:stream", s.handleRESTStreamMessage)
+	mux.HandleFunc("GET /rest/tasks", s.handleRESTListTasks)
+	mux.HandleFunc("GET /rest/tasks/{id}", s.handleRESTGetTask)
+	mux.HandleFunc("POST /rest/tasks/{idAndAction}", s.handleRESTTaskAction)
+	mux.HandleFunc("POST /rest/tasks/{id}/pushNotificationConfigs", s.handleRESTCreatePushConfig)
+	mux.HandleFunc("GET /rest/tasks/{id}/pushNotificationConfigs", s.handleRESTListPushConfigs)
+	mux.HandleFunc("GET /rest/tasks/{id}/pushNotificationConfigs/{configId}", s.handleRESTGetPushConfig)
+	mux.HandleFunc("DELETE /rest/tasks/{id}/pushNotificationConfigs/{configId}", s.handleRESTDeletePushConfig)
+	mux.HandleFunc("GET /rest/extendedAgentCard", s.handleRESTGetExtendedAgentCard)
+	mux.HandleFunc("/", s.handleJSONRPC)
 
 	h := withAuth(withCORS(s.withA2AVersion(mux), s.cors), s.auth)
 	if s.rateLimiter != nil {

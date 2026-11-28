@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,13 +13,25 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 )
 
+// ClientToolHandler handles execution of frontend-declared tools passed in
+// RunAgentInput.Tools. When nil, client-declared tools return a structured
+// client_execution_required payload.
+type ClientToolHandler func(ctx context.Context, toolName string, args json.RawMessage) (any, error)
+
 type Handler struct {
-	mu     sync.RWMutex
-	config agentcore.Config
+	mu                sync.RWMutex
+	config            agentcore.Config
+	clientToolHandler ClientToolHandler
 }
 
 func NewHandler(cfg agentcore.Config) *Handler {
 	return &Handler{config: cfg}
+}
+
+func (h *Handler) SetClientToolHandler(fn ClientToolHandler) {
+	h.mu.Lock()
+	h.clientToolHandler = fn
+	h.mu.Unlock()
 }
 
 func (h *Handler) UpdateConfig(cfg agentcore.Config) {
@@ -27,10 +40,10 @@ func (h *Handler) UpdateConfig(cfg agentcore.Config) {
 	h.config = cfg
 }
 
-func (h *Handler) snapshotConfig() agentcore.Config {
+func (h *Handler) snapshotConfig() (agentcore.Config, ClientToolHandler) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.config
+	return h.config, h.clientToolHandler
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,8 +58,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
-	cfg := h.snapshotConfig()
+	cfg, _ := h.snapshotConfig()
 	caps := CapabilitiesFromConfig(cfg)
+	if caps.Tools == nil {
+		caps.Tools = &ToolsCapabilities{}
+	}
+	caps.Tools.ClientProvided = true
 	writeJSON(w, http.StatusOK, caps)
 }
 
@@ -63,11 +80,7 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	cfg := h.snapshotConfig()
+	cfg, clientToolHandler := h.snapshotConfig()
 	threadID := input.ThreadID
 	if threadID == "" {
 		threadID = generateID("thread")
@@ -77,22 +90,8 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		runID = generateID("run")
 	}
 
-	if threadID != "" && cfg.Store != nil {
-		hasState, err := cfg.Store.Has(r.Context(), threadID)
-		if err == nil && hasState {
-			agent := agentcore.New(cfg)
-			if err := agent.LoadState(r.Context(), threadID); err == nil {
-				msgs := agent.State().Messages()
-				snapshot := MessagesSnapshotEvent{
-					BaseEvent: baseEvent(EventMessagesSnapshot, time.Now()),
-					Messages:  MessagesFromAgent(msgs),
-				}
-				writeSSE(w, flusher, string(EventMessagesSnapshot), snapshot)
-				agent.Close()
-			}
-		}
-	}
-
+	// Load agent BEFORE writing SSE headers so load failures return clean HTTP
+	// 500 JSON rather than corrupting an already-started SSE stream.
 	callCfg := callConfigFromInput(input)
 	agent, err := agentcore.LoadAgent(r.Context(), cfg, agentcore.LoadAgentOptions{
 		ThreadID:          threadID,
@@ -105,17 +104,67 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	defer agent.Close()
 
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	existingMsgs := agent.State().Messages()
+	if len(existingMsgs) > 0 {
+		snapshot := MessagesSnapshotEvent{
+			BaseEvent: baseEvent(EventMessagesSnapshot, time.Now()),
+			Messages:  MessagesFromAgent(existingMsgs),
+		}
+		writeSSE(w, flusher, string(EventMessagesSnapshot), snapshot)
+	}
+
 	converter := NewConverterWithParent(threadID, runID, input.ParentRunID)
 
 	if input.State != nil {
 		writeSSE(w, flusher, string(EventStateSnapshot), converter.StateSnapshot(time.Now(), input.State))
 	}
 
+	// Hydrate prior stateless conversation history from input.Messages when the
+	// loaded thread has no non-system messages yet.
+	if len(input.Messages) > 1 && !hasConversationMessages(existingMsgs) {
+		for _, prior := range MessagesToAgent(input.Messages[:len(input.Messages)-1]) {
+			agent.State().AddMessage(prior)
+		}
+	}
+
+	// Inject AG-UI Context entries so frontend-supplied context reaches the model.
+	if len(input.Context) > 0 {
+		var sb strings.Builder
+		sb.WriteString("Client context:\n")
+		for _, entry := range input.Context {
+			if strings.TrimSpace(entry.Description) != "" {
+				sb.WriteString("- " + strings.TrimSpace(entry.Description) + ": " + entry.Value + "\n")
+			} else if strings.TrimSpace(entry.Value) != "" {
+				sb.WriteString("- " + entry.Value + "\n")
+			}
+		}
+		if ctxText := strings.TrimSpace(sb.String()); ctxText != "Client context:" {
+			agent.State().AddMessage(agentcore.Message{
+				Role:    agentcore.RoleSystem,
+				Name:    "agui_context",
+				Content: ctxText,
+			})
+		}
+	}
+
+	// Register frontend-declared tools that do not collide with server tools.
+	registerClientTools(agent, input.Tools, clientToolHandler)
+
 	if len(input.Resume) > 0 {
-		for _, r := range input.Resume {
+		for _, res := range input.Resume {
+			content := fmt.Sprintf("Interrupt %s resolved with status: %s", res.InterruptID, res.Status)
+			if res.Payload != nil {
+				if raw, mErr := json.Marshal(res.Payload); mErr == nil {
+					content += " payload=" + string(raw)
+				}
+			}
 			agent.Steer(agentcore.Message{
 				Role:    agentcore.RoleSystem,
-				Content: fmt.Sprintf("Interrupt %s resolved with status: %s", r.InterruptID, r.Status),
+				Content: content,
 			})
 		}
 	}
@@ -182,6 +231,54 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		if !terminalSent {
 			writeSSE(w, flusher, string(EventRunError), converter.RunError(time.Now(), runErr))
 		}
+	}
+}
+
+func hasConversationMessages(msgs []agentcore.Message) bool {
+	for _, m := range msgs {
+		if m.Role != agentcore.RoleSystem {
+			return true
+		}
+	}
+	return false
+}
+
+func registerClientTools(agent *agentcore.Agent, defs []ToolDef, handler ClientToolHandler) {
+	if agent == nil || len(defs) == 0 {
+		return
+	}
+	var toRegister []*agentcore.Tool
+	for _, def := range defs {
+		name := strings.TrimSpace(def.Name)
+		if name == "" {
+			continue
+		}
+		if _, exists := agent.GetTool(name); exists {
+			continue
+		}
+		var params map[string]any
+		if m, ok := def.Parameters.(map[string]any); ok {
+			params = m
+		}
+		toolName := name
+		toRegister = append(toRegister, &agentcore.Tool{
+			Name:        toolName,
+			Description: def.Description,
+			Parameters:  params,
+			Func: func(ctx context.Context, args json.RawMessage) (any, error) {
+				if handler != nil {
+					return handler(ctx, toolName, args)
+				}
+				return map[string]any{
+					"status":    "client_execution_required",
+					"tool":      toolName,
+					"arguments": json.RawMessage(args),
+				}, nil
+			},
+		})
+	}
+	if len(toRegister) > 0 {
+		agent.RegisterTools(toRegister...)
 	}
 }
 

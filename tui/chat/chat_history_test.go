@@ -788,3 +788,82 @@ func TestRoleDividerSubtleStyle(t *testing.T) {
 		t.Fatalf("RoleDivider must carry faint (SGR 2): %q", sep)
 	}
 }
+
+func TestAppendDeltaPreservesConsecutiveIdenticalTokens(t *testing.T) {
+	h := NewChatHistory()
+	id := h.AppendDelta("", "1")
+	h.AppendDelta(id, "0")
+	h.AppendDelta(id, "0")
+	h.AppendDelta(id, "0")
+	h.AppendDelta(id, "\n")
+	h.AppendDelta(id, "\n")
+	h.AppendDelta(id, "  ")
+	h.AppendDelta(id, "  ")
+	h.AppendDelta(id, "code")
+
+	msgs := h.Messages()
+	if len(msgs) != 1 || msgs[0].Text != "1000\n\n    code" {
+		t.Fatalf("consecutive identical deltas were dropped: got %q", msgs[0].Text)
+	}
+}
+
+func TestViewportRowToAbsoluteAccountsForStickyAndIndicatorAndClickFollowsTail(t *testing.T) {
+	h := NewChatHistory()
+	h.Append(ChatMessage{Role: RoleUser, Text: "original question"})
+	for i := 0; i < 20; i++ {
+		h.Append(ChatMessage{Role: RoleSystem, Text: "line"})
+	}
+	h.SetMaxRows(6)
+	_ = h.Render(50)
+
+	// Scroll up so both sticky prompt (row 0) and scroll indicator (row 1) appear.
+	h.ScrollBy(5)
+	if got := h.viewportRowToAbsoluteLocked(0); got != -1 {
+		t.Fatalf("sticky row 0 should be unselectable, got %d", got)
+	}
+	if got := h.viewportRowToAbsoluteLocked(1); got != -1 {
+		t.Fatalf("indicator row 1 should be unselectable, got %d", got)
+	}
+	wantFirst := h.cachedTotal - h.offset - h.maxRows
+	if got := h.viewportRowToAbsoluteLocked(2); got != wantFirst {
+		t.Fatalf("first content row (2) should map to %d, got %d", wantFirst, got)
+	}
+
+	// Clicking the indicator row (row 1) jumps straight back to tail.
+	h.Update(core.MouseMsg{Action: core.MousePress, Row: 1, Col: 4})
+	if h.Offset() != 0 {
+		t.Fatalf("clicking scroll indicator did not return to tail: offset=%d", h.Offset())
+	}
+}
+
+func TestChatHistorySearchHighlightAndWidthPreservingJump(t *testing.T) {
+	h := NewChatHistory()
+	h.Append(ChatMessage{Role: RoleAssistant, Text: "alpha line\nneedle target here\nomega line"})
+	for i := 0; i < 20; i++ {
+		h.Append(ChatMessage{Role: RoleSystem, Text: "filler"})
+	}
+	h.SetMaxRows(6)
+	_ = h.Render(120)
+
+	h.SetSearchHighlight("NEEDLE")
+	h.JumpToMessageMatch(0, "NEEDLE", 80)
+
+	if h.cachedWidth != 120 {
+		t.Fatalf("JumpToMessageMatch clobbered rendered width: got %d, want 120", h.cachedWidth)
+	}
+	lines := h.Render(120)
+	var sawHighlight bool
+	for _, ln := range lines {
+		if strings.Contains(ln, searchHighlightStyle) && strings.Contains(stripANSI(ln), "needle") {
+			sawHighlight = true
+			if w := core.VisibleWidth(ln); w != 120 {
+				t.Fatalf("highlighted line width = %d, want 120", w)
+			}
+		}
+	}
+	if !sawHighlight {
+		t.Fatalf("expected highlighted search match in viewport lines: %q", lines)
+	}
+}
+
+

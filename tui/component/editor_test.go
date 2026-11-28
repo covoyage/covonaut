@@ -22,14 +22,20 @@ func TestEditorInsertAndNewline(t *testing.T) {
 func TestEditorUndoRedo(t *testing.T) {
 	e := NewEditor(nil)
 	e.SetFocused(true)
-	e.Update(core.KeyMsg{Data: "abc"})
+	e.Update(core.KeyMsg{Data: "a"})
+	e.Update(core.KeyMsg{Data: "b"})
+	e.Update(core.KeyMsg{Data: "c"})
 	if e.GetValue() != "abc" {
 		t.Fatalf("initial: %q", e.GetValue())
 	}
-	e.Update(core.KeyMsg{Data: "\x1a"})
+	e.Update(core.KeyMsg{Data: "\x1a"}) // Ctrl+Z undo
 	v := e.GetValue()
-	if v == "abc" {
-		t.Fatalf("expected undo to shorten: %q", v)
+	if v != "ab" {
+		t.Fatalf("expected undo to produce %q, got %q", "ab", v)
+	}
+	e.Update(core.KeyMsg{Data: "\x1b[122;6u"}) // Kitty CSI-u: ctrl+shift+z redo
+	if got := e.GetValue(); got != "abc" {
+		t.Fatalf("expected redo to restore %q, got %q", "abc", got)
 	}
 }
 
@@ -69,6 +75,70 @@ func TestEditorSelectAllIsEditorScoped(t *testing.T) {
 	}
 	if got := e.GetSelectedText(); got != "" {
 		t.Fatalf("selection should clear after replacement, got %q", got)
+	}
+}
+
+func TestEditorClickPositionsCursorAndGhostTextFitsWidth(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetFocused(true)
+	e.SetValue("abcdef")
+	_ = e.Render(30)
+
+	// Default prompt is "> " (2 cols). Clicking at col 4 ("c" -> index 2) moves cursor there.
+	e.Update(core.MouseMsg{Action: core.MousePress, Row: 0, Col: 4})
+	e.Update(core.MouseMsg{Action: core.MouseRelease, Row: 0, Col: 4})
+	e.Update(core.KeyMsg{Data: "X"})
+	if got := e.GetValue(); got != "abXcdef" {
+		t.Fatalf("click-to-position cursor failed: got %q, want %q", got, "abXcdef")
+	}
+
+	// Ghost text must never make the rendered line wider than the requested width.
+	e.SetValue("hello")
+	e.SetGhost(" very long completion suggestion that exceeds editor width")
+	lines := e.Render(24)
+	for i, ln := range lines {
+		if w := core.VisibleWidth(ln); w > 24 {
+			t.Fatalf("editor line %d with ghost text overflowed width 24: got %d (%q)", i, w, ln)
+		}
+	}
+}
+
+func TestEditorMouseSelectionReplaceAndNoopDeletePreservesRedo(t *testing.T) {
+	e := NewEditor(nil)
+	e.SetFocused(true)
+	var changes []string
+	e.OnChange(func(v string) { changes = append(changes, v) })
+	e.SetValue("hello world")
+	_ = e.Render(40)
+
+	// Drag-select "world" (cols 8..13 because prompt "> " is 2 cols) and type "Go".
+	e.Update(core.MouseMsg{Action: core.MousePress, Row: 0, Col: 8})
+	e.Update(core.MouseMsg{Action: core.MouseMotion, Row: 0, Col: 13})
+	e.Update(core.MouseMsg{Action: core.MouseRelease, Row: 0, Col: 13})
+	e.Update(core.KeyMsg{Data: "G"})
+	if got := e.GetValue(); got != "hello G" {
+		t.Fatalf("typing over mouse selection = %q, want %q", got, "hello G")
+	}
+
+	// Undo once, then press Ctrl+U at col 0 (no-op) — redo stack must stay intact.
+	e.Update(core.KeyMsg{Data: "\x1a"}) // undo -> "hello world"
+	e.Update(core.KeyMsg{Data: "\x01"}) // Ctrl+A -> col 0
+	e.Update(core.KeyMsg{Data: "\x15"}) // Ctrl+U at col 0 (no-op)
+	e.Update(core.KeyMsg{Data: "\x1b[122;6u"}) // Ctrl+Shift+Z redo -> "hello G"
+	if got := e.GetValue(); got != "hello G" {
+		t.Fatalf("no-op delete at col 0 wiped redo stack: got %q, want %q", got, "hello G")
+	}
+
+	// Line-join via deleteWordBackward fires onChange.
+	changes = nil
+	e.SetValue("foo\nbar")
+	e.Update(core.KeyMsg{Data: "\x01"}) // start of line 2 ("bar")
+	e.Update(core.KeyMsg{Data: "\x17"}) // Ctrl+W joins lines
+	if got := e.GetValue(); got != "foobar" {
+		t.Fatalf("deleteWordBackward at col 0 = %q, want %q", got, "foobar")
+	}
+	if len(changes) == 0 || changes[len(changes)-1] != "foobar" {
+		t.Fatalf("deleteWordBackward line-join did not fire onChange: %v", changes)
 	}
 }
 

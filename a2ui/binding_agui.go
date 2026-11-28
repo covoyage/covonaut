@@ -41,6 +41,10 @@ func FromCustomEvent(ev agui.CustomEvent) (env Envelope, ok bool, err error) {
 	return parsed, true, nil
 }
 
+// AGUIClientEventName is the AG-UI CUSTOM event name carrying client-to-server
+// A2UI messages (actions and validation errors).
+const AGUIClientEventName = "a2ui_client"
+
 // EnvelopesToCustomEvents converts a batch of envelopes into AG-UI custom
 // events, preserving order.
 func EnvelopesToCustomEvents(envs []Envelope) []agui.CustomEvent {
@@ -49,4 +53,31 @@ func EnvelopesToCustomEvents(envs []Envelope) []agui.CustomEvent {
 		out = append(out, ToCustomEvent(env))
 	}
 	return out
+}
+
+// ClientMessageToCustomEvent wraps an A2UI client-to-server message (action or
+// error) as an AG-UI custom event.
+func ClientMessageToCustomEvent(cm ClientMessage) (agui.CustomEvent, error) {
+	if (cm.Action == nil) == (cm.Error == nil) {
+		return agui.CustomEvent{}, errInvalidClientMessage
+	}
+	return agui.CustomEvent{
+		BaseEvent: agui.BaseEvent{Type: agui.EventCustom},
+		Name:      AGUIClientEventName,
+		Value:     cm,
+	}, nil
+}
+
+// CustomEventToClientMessage extracts an A2UI ClientMessage from an AG-UI
+// custom event. Returns ok=false for non-matching events.
+func CustomEventToClientMessage(ev agui.CustomEvent) (ClientMessage, bool, error) {
+	if ev.Name != AGUIClientEventName {
+		return ClientMessage{}, false, nil
+	}
+	return decodeClientMessageAny(ev.Value)
+}
+
+var errInvalidClientMessage = ClientError{
+	Code:    CodeValidationFailed,
+	Message: "client message must contain exactly one of action or error",
 }

@@ -99,6 +99,37 @@ func TestMatchesKeyModifierNoise(t *testing.T) {
 	if MatchesKey("\x1b[99;65u", "ctrl+c") {
 		t.Error("caps-lock-bit-only must not match ctrl+c")
 	}
+	// Chords with Shift (ctrl+shift+z, ctrl+shift+p) must not collapse into
+	// non-shifted chords (ctrl+z, ctrl+p).
+	if MatchesKey("\x1b[122;6u", "ctrl+z") {
+		t.Error("ctrl+shift+z must not match ctrl+z")
+	}
+	if !MatchesKey("\x1b[122;6u", "ctrl+shift+z") {
+		t.Error("ctrl+shift+z must match ctrl+shift+z")
+	}
+	if MatchesKey("\x1b[112;6u", "ctrl+p") {
+		t.Error("ctrl+shift+p must not match ctrl+p")
+	}
+	if !MatchesKey("\x1b[112;6u", "ctrl+shift+p") {
+		t.Error("ctrl+shift+p must match ctrl+shift+p")
+	}
+	// Common key ID aliases (esc, pgup, pgdn, del, return, space) must match.
+	for _, tc := range []struct {
+		data string
+		id   KeyID
+	}{
+		{"\x1b", "esc"},
+		{"\x1b[5~", "pgup"},
+		{"\x1b[6~", "pgdn"},
+		{"\x1b[6~", "pgdown"},
+		{"\x1b[3~", "del"},
+		{"\r", "return"},
+		{" ", "space"},
+	} {
+		if !MatchesKey(tc.data, tc.id) {
+			t.Errorf("MatchesKey(%q, %q) = false, want true", tc.data, tc.id)
+		}
+	}
 }
 
 // Bindings that explicitly request Meta must not collapse to the unchorded

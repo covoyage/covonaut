@@ -458,11 +458,13 @@ func keysEqual(got Key, want parsedKeyID) bool {
 	}
 	gotMods := matchableMods(got.Mods, want.mods)
 	wantMods := want.mods
-	// For printable keys, Shift is encoded in the case of the rune, so we
-	// compare mods *excluding* Shift.
-	if len(got.Name) == 1 {
+	// For unchorded printable keys, Shift is encoded in the rune itself (e.g.
+	// "A" vs "a"), so ignore Shift only when no chord modifier is present and
+	// the binding does not require Shift. Chords like ctrl+shift+z and
+	// ctrl+shift+p must remain distinct from ctrl+z and ctrl+p.
+	const chordMods = ModCtrl | ModAlt | ModSuper | ModMeta
+	if len(got.Name) == 1 && gotMods&chordMods == 0 && wantMods&(chordMods|ModShift) == 0 {
 		gotMods &^= ModShift
-		wantMods &^= ModShift
 	}
 	return gotMods == wantMods
 }
@@ -472,6 +474,22 @@ func parseKeyID(id string) parsedKeyID {
 	result := parsedKeyID{}
 	for i, p := range parts {
 		if i == len(parts)-1 {
+			switch p {
+			case "esc":
+				p = "escape"
+			case "pgup":
+				p = "pageup"
+			case "pgdn", "pgdown":
+				p = "pagedown"
+			case "del":
+				p = "delete"
+			case "bs":
+				p = "backspace"
+			case "return":
+				p = "enter"
+			case "space":
+				p = " "
+			}
 			result.name = p
 			continue
 		}

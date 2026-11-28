@@ -77,7 +77,7 @@ func NewSessionSelector() *SessionSelector {
 		"session.up":      {DefaultKeys: []string{"up", "ctrl+p"}},
 		"session.down":    {DefaultKeys: []string{"down", "ctrl+n"}},
 		"session.confirm": {DefaultKeys: []string{"enter"}},
-		"session.cancel":  {DefaultKeys: []string{"esc"}},
+		"session.cancel":  {DefaultKeys: []string{"escape"}},
 		"session.delete":  {DefaultKeys: []string{"ctrl+x"}},
 		"session.rename":  {DefaultKeys: []string{"ctrl+r"}},
 		"session.filter":  {DefaultKeys: []string{"/"}},
@@ -280,24 +280,46 @@ func (s *SessionSelector) processKeys(data string) {
 	}
 }
 
+func trimLastRuneString(s string) string {
+	r := []rune(s)
+	if len(r) == 0 {
+		return s
+	}
+	return string(r[:len(r)-1])
+}
+
 func (s *SessionSelector) handleFocusInput(data string) {
 	if terminal.MatchesKey(data, "enter") {
 		s.endFocus()
 		s.confirm()
 		return
 	}
+	if terminal.MatchesKey(data, "escape") {
+		s.mu.Lock()
+		s.focusMode = false
+		s.filter = ""
+		s.applyFilterLocked()
+		s.mu.Unlock()
+		return
+	}
 	if terminal.MatchesKey(data, "backspace") {
 		s.mu.Lock()
 		if len(s.filter) > 0 {
-			s.filter = s.filter[:len(s.filter)-1]
+			s.filter = trimLastRuneString(s.filter)
 			s.applyFilterLocked()
 		}
 		s.mu.Unlock()
 		return
 	}
-	if len(data) == 1 && data[0] >= 32 && data[0] < 127 {
+	var added strings.Builder
+	for _, k := range terminal.ParseKeys(data) {
+		if !k.IsRelease() && k.IsPrintable() && k.Rune != 0 {
+			added.WriteRune(k.Rune)
+		}
+	}
+	if added.Len() > 0 {
 		s.mu.Lock()
-		s.filter += data
+		s.filter += added.String()
 		s.applyFilterLocked()
 		s.mu.Unlock()
 	}
@@ -334,14 +356,20 @@ func (s *SessionSelector) handleRenameInput(data string) {
 	if terminal.MatchesKey(data, "backspace") {
 		s.mu.Lock()
 		if len(s.renameBuf) > 0 {
-			s.renameBuf = s.renameBuf[:len(s.renameBuf)-1]
+			s.renameBuf = trimLastRuneString(s.renameBuf)
 		}
 		s.mu.Unlock()
 		return
 	}
-	if len(data) == 1 && data[0] >= 32 && data[0] < 127 {
+	var added strings.Builder
+	for _, k := range terminal.ParseKeys(data) {
+		if !k.IsRelease() && k.IsPrintable() && k.Rune != 0 {
+			added.WriteRune(k.Rune)
+		}
+	}
+	if added.Len() > 0 {
 		s.mu.Lock()
-		s.renameBuf += data
+		s.renameBuf += added.String()
 		s.mu.Unlock()
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -236,7 +237,20 @@ func (s *Server) handleRESTCreatePushConfig(w http.ResponseWriter, r *http.Reque
 		writeRESTError(w, http.StatusBadRequest, "invalid request body: %v", err)
 		return
 	}
+	if config.URL == "" {
+		writeRESTError(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	if !s.allowPrivateV1Push {
+		if err := validateWebhookURL(config.URL); err != nil {
+			writeRESTError(w, http.StatusBadRequest, "invalid webhook URL: %v", err)
+			return
+		}
+	}
 	config.TaskID = id
+	if config.ID == "" {
+		config.ID = fmt.Sprintf("push-%d", time.Now().UnixNano())
+	}
 	if err := s.handler.SetPushNotification(r.Context(), SetPushNotificationRequest{
 		ID:     id,
 		Config: PushNotificationConfig{URL: config.URL, Token: config.Token},
@@ -244,27 +258,233 @@ func (s *Server) handleRESTCreatePushConfig(w http.ResponseWriter, r *http.Reque
 		writeRESTError(w, http.StatusInternalServerError, "failed to set push config: %v", err)
 		return
 	}
+	s.storeV1PushConfig(config)
 	writeRESTJSON(w, config)
+}
+
+// handleRESTGetPushConfig handles GET /rest/tasks/{id}/pushNotificationConfigs/{configId}
+func (s *Server) handleRESTGetPushConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.handler.Card().Capabilities.PushNotifications {
+		writeRESTError(w, http.StatusBadRequest, "push notifications not supported")
+		return
+	}
+	taskID := r.PathValue("id")
+	configID := r.PathValue("configId")
+	if taskID == "" || configID == "" {
+		writeRESTError(w, http.StatusBadRequest, "missing task id or config id")
+		return
+	}
+	s.v1PushMu.RLock()
+	config, ok := s.v1PushConfigs[taskID][configID]
+	s.v1PushMu.RUnlock()
+	if !ok {
+		writeRESTError(w, http.StatusNotFound, "push notification config not found")
+		return
+	}
+	writeRESTJSON(w, config)
+}
+
+// handleRESTListPushConfigs handles GET /rest/tasks/{id}/pushNotificationConfigs
+func (s *Server) handleRESTListPushConfigs(w http.ResponseWriter, r *http.Request) {
+	if !s.handler.Card().Capabilities.PushNotifications {
+		writeRESTError(w, http.StatusBadRequest, "push notifications not supported")
+		return
+	}
+	taskID := r.PathValue("id")
+	if taskID == "" {
+		writeRESTError(w, http.StatusBadRequest, "missing task id")
+		return
+	}
+	query := r.URL.Query()
+	pageSize := 50
+	if raw := query.Get("pageSize"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			writeRESTError(w, http.StatusBadRequest, "pageSize must be between 1 and 100")
+			return
+		}
+		pageSize = n
+	}
+	pageToken := query.Get("pageToken")
+
+	s.v1PushMu.RLock()
+	byID := s.v1PushConfigs[taskID]
+	configs := make([]V1TaskPushNotificationConfig, 0, len(byID))
+	for _, cfg := range byID {
+		configs = append(configs, cfg)
+	}
+	s.v1PushMu.RUnlock()
+	sort.Slice(configs, func(i, j int) bool { return configs[i].ID < configs[j].ID })
+
+	start := 0
+	if pageToken != "" {
+		for i, cfg := range configs {
+			if cfg.ID > pageToken {
+				start = i
+				break
+			}
+			start = len(configs)
+		}
+	}
+	end := start + pageSize
+	if end > len(configs) {
+		end = len(configs)
+	}
+	nextToken := ""
+	if end < len(configs) && end > start {
+		nextToken = configs[end-1].ID
+	}
+	writeRESTJSON(w, V1ListPushConfigsResponse{
+		Configs:       configs[start:end],
+		NextPageToken: nextToken,
+	})
+}
+
+// handleRESTDeletePushConfig handles DELETE /rest/tasks/{id}/pushNotificationConfigs/{configId}
+func (s *Server) handleRESTDeletePushConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.handler.Card().Capabilities.PushNotifications {
+		writeRESTError(w, http.StatusBadRequest, "push notifications not supported")
+		return
+	}
+	taskID := r.PathValue("id")
+	configID := r.PathValue("configId")
+	if taskID == "" || configID == "" {
+		writeRESTError(w, http.StatusBadRequest, "missing task id or config id")
+		return
+	}
+	s.v1PushMu.Lock()
+	configs := s.v1PushConfigs[taskID]
+	if configs == nil {
+		s.v1PushMu.Unlock()
+		writeRESTError(w, http.StatusNotFound, "push notification config not found")
+		return
+	}
+	if _, exists := configs[configID]; !exists {
+		s.v1PushMu.Unlock()
+		writeRESTError(w, http.StatusNotFound, "push notification config not found")
+		return
+	}
+	delete(configs, configID)
+	remaining := len(configs)
+	if remaining == 0 {
+		delete(s.v1PushConfigs, taskID)
+	}
+	s.v1PushMu.Unlock()
+	if remaining == 0 {
+		if deleter, ok := s.handler.(PushNotificationDeleter); ok {
+			_ = deleter.DeletePushNotification(r.Context(), taskID)
+		}
+	}
+	writeRESTJSON(w, map[string]any{})
+}
+
+// handleRESTGetExtendedAgentCard handles GET /rest/extendedAgentCard
+func (s *Server) handleRESTGetExtendedAgentCard(w http.ResponseWriter, _ *http.Request) {
+	if s.extendedCard == nil {
+		writeRESTError(w, http.StatusNotFound, "extended Agent Card not configured")
+		return
+	}
+	writeRESTJSON(w, s.effectiveExtendedAgentCard())
 }
 
 // handleRESTListTasks handles GET /rest/tasks
 func (s *Server) handleRESTListTasks(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	limit, _ := strconv.Atoi(query.Get("limit"))
+	contextID := query.Get("contextId")
+	if contextID == "" {
+		contextID = query.Get("sessionId")
+	}
+	legacyState, err := taskStateFromV1(query.Get("status"))
+	if err != nil {
+		writeRESTError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
+	var historyLength *int
+	if raw := query.Get("historyLength"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeRESTError(w, http.StatusBadRequest, "historyLength must be non-negative")
+			return
+		}
+		historyLength = &n
+	}
+	pageSize := 50
+	if raw := query.Get("pageSize"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			writeRESTError(w, http.StatusBadRequest, "pageSize must be between 1 and 100")
+			return
+		}
+		pageSize = n
+	} else if raw := query.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 100 {
+			pageSize = n
+		}
+	}
+	var statusAfter time.Time
+	if raw := query.Get("statusTimestampAfter"); raw != "" {
+		statusAfter, err = time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeRESTError(w, http.StatusBadRequest, "statusTimestampAfter must be an RFC3339 timestamp")
+			return
+		}
+	}
+	cursor, err := decodeV1TaskCursor(query.Get("pageToken"))
+	if err != nil {
+		writeRESTError(w, http.StatusBadRequest, "%v", err)
+		return
+	}
+	includeArtifacts := query.Get("includeArtifacts") == "true"
+
 	result, err := s.handler.QueryTasks(r.Context(), QueryTasksRequest{
-		SessionID: query.Get("sessionId"),
-		Limit:     limit,
+		SessionID: contextID,
+		State:     legacyState,
 	})
 	if err != nil {
 		writeRESTError(w, http.StatusInternalServerError, "query failed: %v", err)
 		return
 	}
-	tasks := make([]V1Task, 0, len(result.Tasks))
-	for _, t := range result.Tasks {
-		vt := taskToV1(t)
-		tasks = append(tasks, vt)
+	sort.SliceStable(result.Tasks, func(i, j int) bool {
+		left, right := taskUpdatedAt(result.Tasks[i]), taskUpdatedAt(result.Tasks[j])
+		if left.Equal(right) {
+			return result.Tasks[i].ID < result.Tasks[j].ID
+		}
+		return left.After(right)
+	})
+	matching := make([]*Task, 0, len(result.Tasks))
+	for _, task := range result.Tasks {
+		updatedAt := taskUpdatedAt(task)
+		if !statusAfter.IsZero() && updatedAt.Before(statusAfter) {
+			continue
+		}
+		matching = append(matching, task)
 	}
-	writeRESTJSON(w, V1ListTasksResponse{Tasks: tasks, PageSize: limit, TotalSize: len(tasks)})
+	filtered := make([]*Task, 0, len(matching))
+	for _, task := range matching {
+		if cursor != nil && !taskAfterV1Cursor(task, *cursor) {
+			continue
+		}
+		filtered = append(filtered, task)
+	}
+	total := len(matching)
+	end := pageSize
+	if end > len(filtered) {
+		end = len(filtered)
+	}
+	tasks := make([]V1Task, 0, end)
+	for _, t := range filtered[:end] {
+		tasks = append(tasks, taskToV1Options(t, historyLength, includeArtifacts))
+	}
+	nextPageToken := ""
+	if end < len(filtered) && end > 0 {
+		nextPageToken = encodeV1TaskCursor(filtered[end-1])
+	}
+	writeRESTJSON(w, V1ListTasksResponse{
+		Tasks:         tasks,
+		NextPageToken: nextPageToken,
+		PageSize:      pageSize,
+		TotalSize:     total,
+	})
 }
 
 // ---------------------------------------------------------------------------
