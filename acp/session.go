@@ -939,6 +939,33 @@ func BuildToolTitle(name string, args map[string]any) string {
 			return "generate image: " + truncateStr(prompt, 50)
 		}
 		return "generate image"
+	case "mcp":
+		action, _ := args["action"].(string)
+		server, _ := args["server"].(string)
+		if server == "" {
+			server, _ = args["name"].(string)
+		}
+		tool, _ := args["tool"].(string)
+		if action == "call" || (action == "" && tool != "") {
+			if server != "" && tool != "" {
+				return "mcp: " + server + "/" + tool
+			}
+			if tool != "" {
+				return "mcp: " + tool
+			}
+		}
+		if action != "" && server != "" {
+			return "mcp " + action + ": " + server
+		}
+		if action != "" {
+			return "mcp " + action
+		}
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		rest := strings.TrimPrefix(name, "mcp__")
+		if server, tool, ok := strings.Cut(rest, "__"); ok && server != "" && tool != "" {
+			return "mcp: " + server + "/" + tool
+		}
 	}
 	return name
 }

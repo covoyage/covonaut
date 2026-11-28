@@ -15,9 +15,10 @@ const skillMetadataSourceModel = "model_selection"
 
 type skillExtension struct {
 	BaseLifecycleHook
-	agent    *Agent
-	skills   []skill.Skill
-	selected []string
+	agent     *Agent
+	skills    []skill.Skill
+	selected  []string
+	readCheck func(skill.Skill) error
 }
 
 // NewSkillExtension exposes discovered skills to the model and expands
@@ -31,6 +32,32 @@ func NewSkillExtension(skills []skill.Skill, selected []string) Extension {
 	}
 }
 
+func (e *skillExtension) SetReadCheck(fn func(skill.Skill) error) {
+	e.readCheck = fn
+}
+
+func (e *skillExtension) allowedSkills() []skill.Skill {
+	if e.readCheck == nil {
+		return e.skills
+	}
+	out := make([]skill.Skill, 0, len(e.skills))
+	for _, item := range e.skills {
+		if e.readCheck(item) == nil {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (e *skillExtension) expandSkill(item skill.Skill, args string) (string, error) {
+	if e.readCheck != nil {
+		if err := e.readCheck(item); err != nil {
+			return "", err
+		}
+	}
+	return skill.ExplicitInvocationChecked(item, args)
+}
+
 func (e *skillExtension) Name() string { return skillExtensionName }
 func (e *skillExtension) Init(_ context.Context, agent *Agent) error {
 	e.agent = agent
@@ -40,7 +67,7 @@ func (*skillExtension) Dispose() error                 { return nil }
 func (e *skillExtension) LifecycleHook() LifecycleHook { return e }
 
 func (e *skillExtension) SystemPromptSuffix() string {
-	return skill.Index(e.skills)
+	return skill.Index(e.allowedSkills())
 }
 
 // SetSelected updates the set of selected skills at runtime.
@@ -50,20 +77,27 @@ func (e *skillExtension) SetSelected(selected []string) {
 
 func (e *skillExtension) TransformContext(_ context.Context, msgs []Message) []Message {
 	out := make([]Message, 0, len(msgs)+1)
-	if selected, _ := skill.ResolveSelection(e.skills, e.selected); len(selected) > 0 {
-		out = append(out, Message{
-			Role:    RoleSystem,
-			Content: skill.ActivePrompt(selected),
-		})
+	if selected, _ := skill.ResolveSelection(e.allowedSkills(), e.selected); len(selected) > 0 {
+		if prompt := skill.ActivePrompt(selected); prompt != "" {
+			out = append(out, Message{
+				Role:    RoleSystem,
+				Content: prompt,
+			})
+		}
 	}
 	for i, msg := range msgs {
 		if msg.Role == RoleUser {
 			if cmd, ok := skill.ParseCommand(msg.Content); ok {
 				if item, found := skill.FindByName(e.skills, cmd.Name); found {
-					if i == len(msgs)-1 {
-						e.emitSkillLoaded(item, "explicit_command", cmd.Args)
+					expanded, err := e.expandSkill(item, cmd.Args)
+					if err != nil {
+						msg.Content = fmt.Sprintf("Requested skill %q cannot be loaded: %v", cmd.Name, err)
+					} else {
+						if i == len(msgs)-1 {
+							e.emitSkillLoaded(item, "explicit_command", cmd.Args)
+						}
+						msg.Content = expanded
 					}
-					msg.Content = skill.ExplicitInvocation(item, cmd.Args)
 				} else {
 					msg.Content = fmt.Sprintf("Requested skill %q was not found. Available skills: %s", cmd.Name, strings.Join(e.availableNames(), ", "))
 				}
@@ -86,9 +120,9 @@ func (e *skillExtension) AfterModelCall(_ context.Context, arc *AgentRunContext,
 	if !found || item.DisableModelInvocation {
 		return
 	}
-	e.emitSkillLoaded(item, skillMetadataSourceModel, cmd.Args)
 
 	if loadedSkillNames(arc.Messages)[item.Name] {
+		e.emitSkillLoaded(item, skillMetadataSourceModel, cmd.Args)
 		arc.Agent.FollowUp(Message{
 			Role:    RoleSystem,
 			Content: fmt.Sprintf("Skill %q is already loaded. Continue using it to solve the current task and provide the final answer.", item.Name),
@@ -97,10 +131,16 @@ func (e *skillExtension) AfterModelCall(_ context.Context, arc *AgentRunContext,
 				skillMetadataSourceKey: skillMetadataSourceModel,
 			},
 		})
-	} else {
+	} else if expanded, err := e.expandSkill(item, cmd.Args); err != nil {
 		arc.Agent.FollowUp(Message{
 			Role:    RoleSystem,
-			Content: skill.ExplicitInvocation(item, cmd.Args),
+			Content: fmt.Sprintf("Skill %q cannot be loaded: %v", item.Name, err),
+		})
+	} else {
+		e.emitSkillLoaded(item, skillMetadataSourceModel, cmd.Args)
+		arc.Agent.FollowUp(Message{
+			Role:    RoleSystem,
+			Content: expanded,
 			Metadata: map[string]any{
 				skillMetadataNameKey:   item.Name,
 				skillMetadataSourceKey: skillMetadataSourceModel,
@@ -115,8 +155,9 @@ func (e *skillExtension) AfterModelCall(_ context.Context, arc *AgentRunContext,
 }
 
 func (e *skillExtension) availableNames() []string {
-	names := make([]string, 0, len(e.skills))
-	for _, item := range e.skills {
+	allowed := e.allowedSkills()
+	names := make([]string, 0, len(allowed))
+	for _, item := range allowed {
 		names = append(names, item.Name)
 	}
 	return names

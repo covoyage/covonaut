@@ -118,14 +118,26 @@ func MessageTextBody(m Message) string {
 			b.WriteString(bl.Text)
 			b.WriteString("\n</thinking>")
 		case BlockKindImage:
-			if bl.URL == "" {
+			if bl.URL == "" && bl.URI == "" {
 				continue
 			}
 			if b.Len() > 0 {
 				b.WriteByte('\n')
 			}
-			b.WriteString("[image] ")
-			b.WriteString(bl.URL)
+			if media, ok := dataURLMediaType(bl.URL); ok {
+				if bl.MediaType != "" {
+					media = bl.MediaType
+				}
+				b.WriteString("[image: ")
+				b.WriteString(media)
+				b.WriteByte(']')
+			} else if bl.URL != "" {
+				b.WriteString("[image] ")
+				b.WriteString(bl.URL)
+			} else {
+				b.WriteString("[image] ")
+				b.WriteString(bl.URI)
+			}
 		case BlockKindToolCall:
 			if bl.Name == "" {
 				continue

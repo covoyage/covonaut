@@ -72,7 +72,7 @@ func contentLengthForBudget(rawContent any) int64 {
 		for _, p := range c {
 			switch p.Kind {
 			case BlockKindImage:
-				total += imageCharEquivalent
+				total += EstimateImageTokens(p) * charsPerToken
 			default:
 				total += int64(len(p.Text))
 			}

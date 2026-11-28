@@ -20,6 +20,7 @@ type Skill struct {
 	AllowedTools           []string
 	DisableModelInvocation bool
 	Metadata               map[string]string
+	rootDir                string
 }
 
 // Diagnostic reports a non-fatal issue found while loading a skill.
@@ -65,9 +66,22 @@ func Index(skills []Skill) string {
 
 // ExplicitInvocation expands a skill into a canonical user-facing prompt block.
 func ExplicitInvocation(item Skill, args string) string {
+	expanded, err := ExplicitInvocationChecked(item, args)
+	if err != nil {
+		return ""
+	}
+	return expanded
+}
+
+// ExplicitInvocationChecked expands a skill after re-verifying disk containment
+// for skills loaded from filesystem roots.
+func ExplicitInvocationChecked(item Skill, args string) (string, error) {
 	var b strings.Builder
 	body, err := readSkillBody(item)
 	if err != nil {
+		if item.rootDir != "" {
+			return "", err
+		}
 		body = strings.TrimSpace(item.Body)
 	}
 	b.WriteString(`<skill name="` + escapeXML(item.Name) + `" path="` + escapeXML(item.FilePath) + `" base_dir="` + escapeXML(item.BaseDir) + `">` + "\n")
@@ -78,7 +92,7 @@ func ExplicitInvocation(item Skill, args string) string {
 		b.WriteString("\n\nUser: ")
 		b.WriteString(args)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // ActivePrompt expands selected skills into a system-facing instruction block.
@@ -87,15 +101,25 @@ func ActivePrompt(skills []Skill) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("<active_skills>\n")
+	wrote := 0
 	for _, item := range skills {
 		body, err := readSkillBody(item)
 		if err != nil {
+			if item.rootDir != "" {
+				continue
+			}
 			body = strings.TrimSpace(item.Body)
 		}
+		if wrote == 0 {
+			b.WriteString("<active_skills>\n")
+		}
+		wrote++
 		b.WriteString("  <skill name=\"" + escapeXML(item.Name) + "\" path=\"" + escapeXML(item.FilePath) + "\" base_dir=\"" + escapeXML(item.BaseDir) + "\">\n")
 		b.WriteString(body)
 		b.WriteString("\n  </skill>\n")
+	}
+	if wrote == 0 {
+		return ""
 	}
 	b.WriteString("</active_skills>")
 	return b.String()
@@ -192,6 +216,16 @@ func LoadPath(path string) ([]Skill, []Diagnostic, error) {
 		return nil, nil, err
 	}
 	if !info.IsDir() {
+		realDir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := withinResolvedRoot(path, realDir); err != nil {
+			return nil, []Diagnostic{{
+				Path:    path,
+				Message: "skill file escapes skill directory via symlink; skipping",
+			}}, nil
+		}
 		item, diagnostics, err := loadSkillFile(path)
 		if err != nil {
 			return nil, diagnostics, err
@@ -199,9 +233,21 @@ func LoadPath(path string) ([]Skill, []Diagnostic, error) {
 		if item == nil {
 			return nil, diagnostics, nil
 		}
+		item.rootDir = realDir
 		return []Skill{*item}, diagnostics, nil
 	}
 	return loadSkillsFromDir(path)
+}
+
+func withinResolvedRoot(target, realRoot string) (string, error) {
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", err
+	}
+	if realTarget != realRoot && !strings.HasPrefix(realTarget, realRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("skill path %q resolves outside skill root %q", target, realRoot)
+	}
+	return realTarget, nil
 }
 
 func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
@@ -209,18 +255,40 @@ func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
 	var out []Skill
 	var diagnostics []Diagnostic
 	var walk func(string) error
 	walk = func(dir string) error {
+		if _, err := withinResolvedRoot(dir, realRoot); err != nil {
+			diagnostics = append(diagnostics, Diagnostic{
+				Path:    dir,
+				Message: "skill directory escapes skill root via symlink; skipping",
+			})
+			return nil
+		}
 		skillFile := filepath.Join(dir, "SKILL.md")
 		if info, err := os.Stat(skillFile); err == nil && !info.IsDir() {
+			if _, err := withinResolvedRoot(skillFile, realRoot); err != nil {
+				diagnostics = append(diagnostics, Diagnostic{
+					Path:    skillFile,
+					Message: "skill file escapes skill root via symlink; skipping",
+				})
+				return nil
+			}
 			item, diags, loadErr := loadSkillFile(skillFile)
 			diagnostics = append(diagnostics, diags...)
 			if loadErr != nil {
 				return loadErr
 			}
 			if item != nil {
+				item.rootDir = realRoot
 				out = append(out, *item)
 			}
 			return nil

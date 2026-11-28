@@ -270,6 +270,18 @@ func parseMetadata(value string) map[string]string {
 }
 
 func readSkillBody(item Skill) (string, error) {
+	if item.rootDir != "" {
+		realFile, err := withinResolvedRoot(item.FilePath, item.rootDir)
+		if err != nil {
+			return "", err
+		}
+		raw, err := os.ReadFile(realFile)
+		if err != nil {
+			return "", err
+		}
+		_, content, _ := parseFrontmatter(string(raw), item.FilePath)
+		return strings.TrimSpace(content), nil
+	}
 	if strings.TrimSpace(item.Body) != "" {
 		return strings.TrimSpace(item.Body), nil
 	}

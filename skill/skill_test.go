@@ -163,6 +163,62 @@ Use references/guide.md when needed.`)
 	}
 }
 
+func TestSkillDiscoveryAndInvocationRejectSymlinkEscapes(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	mustWriteSkill(t, outside, `---
+name: escaped
+description: Escaped outside root
+---
+SECRET OUTSIDE CONTENT`)
+
+	escapeDir := filepath.Join(root, "escaped")
+	if err := os.MkdirAll(escapeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(escapeDir, "SKILL.md")); err != nil {
+		t.Skip(err)
+	}
+
+	validPath := filepath.Join(root, "valid", "SKILL.md")
+	mustWriteSkill(t, validPath, `---
+name: valid
+description: Legitimate skill
+---
+Safe initial body`)
+
+	skills, diags, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skills) != 1 || skills[0].Name != "valid" {
+		t.Fatalf("expected only valid skill, got %+v", skills)
+	}
+	sawEscapeDiag := false
+	for _, d := range diags {
+		if strings.Contains(d.Message, "escapes skill root") {
+			sawEscapeDiag = true
+		}
+	}
+	if !sawEscapeDiag {
+		t.Fatalf("expected symlink escape diagnostic, got %+v", diags)
+	}
+
+	// Swap valid SKILL.md to a symlink outside root after discovery: cached Body must NOT leak.
+	if err := os.Remove(validPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, validPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExplicitInvocationChecked(skills[0], ""); err == nil {
+		t.Fatal("expected error when SKILL.md became an escaping symlink after discovery")
+	}
+	if got := ActivePrompt(skills); got != "" {
+		t.Fatalf("expected empty ActivePrompt on symlink escape, got %q", got)
+	}
+}
+
 func mustWriteSkill(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

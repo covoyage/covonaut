@@ -479,6 +479,12 @@ func (e *Executor) executeRolling(ctx context.Context, calls []ToolCall, state *
 	var wg sync.WaitGroup
 	inFlight := 0
 	poolIdle := sync.NewCond(&mu)
+	stopCancelWake := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		poolIdle.Broadcast()
+		mu.Unlock()
+	})
+	defer stopCancelWake()
 
 	runOne := func(idx int, tc ToolCall) {
 		defer func() {
@@ -515,12 +521,24 @@ func (e *Executor) executeRolling(ctx context.Context, calls []ToolCall, state *
 	}
 
 	for i := 0; i < len(calls); {
+		if ctx.Err() != nil {
+			// Skip spawning further goroutines or waiting on pool slots once
+			// the batch context is already cancelled; preserve OnStart/OnEnd pairing.
+			runOne(i, calls[i])
+			i++
+			continue
+		}
 		if eligible(calls[i]) {
 			mu.Lock()
-			for inFlight >= int(concurrency) {
+			for inFlight >= int(concurrency) && ctx.Err() == nil {
 				poolIdle.Wait()
 			}
 			mu.Unlock()
+			if ctx.Err() != nil {
+				runOne(i, calls[i])
+				i++
+				continue
+			}
 			startPooled(i, calls[i])
 			i++
 			continue
