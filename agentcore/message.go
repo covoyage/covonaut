@@ -1,6 +1,10 @@
 package agentcore
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
 
 // Role represents the sender of a message in a conversation.
 type Role string
@@ -38,18 +42,52 @@ type ToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+type ToolOutcomeStatus string
+
+const (
+	ToolOutcomeCompleted ToolOutcomeStatus = "completed"
+	ToolOutcomeFailed    ToolOutcomeStatus = "failed"
+	ToolOutcomeCancelled ToolOutcomeStatus = "cancelled"
+)
+
+type ToolOutcome struct {
+	Status ToolOutcomeStatus `json:"status"`
+	Error  string            `json:"error,omitempty"`
+}
+
+type CompactionRecord struct {
+	ID      string `json:"id"`
+	Reason  string `json:"reason"`
+	Summary string `json:"summary"`
+}
+
+func ToolOutcomeForError(err error) *ToolOutcome {
+	outcome := &ToolOutcome{Status: ToolOutcomeCompleted}
+	if err != nil {
+		outcome.Status = ToolOutcomeFailed
+		outcome.Error = err.Error()
+		if errors.Is(err, context.Canceled) {
+			outcome.Status = ToolOutcomeCancelled
+		}
+	}
+	return outcome
+}
+
 // Message represents a single message in the conversation history.
 type Message struct {
 	// ID optional stable id for merge semantics: AddMessage replaces an existing
 	// message with the same non-empty ID instead of appending (LangGraph add_messages style).
-	ID         string         `json:"id,omitempty"`
-	Role       Role           `json:"role"`
-	Content    string         `json:"content,omitempty"`
-	ToolCalls  []ToolCall     `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	Name       string         `json:"name,omitempty"`
-	Type       MessageType    `json:"type,omitempty"`
-	Metadata   map[string]any `json:"metadata,omitempty"`
+	ID          string            `json:"id,omitempty"`
+	Role        Role              `json:"role"`
+	Content     string            `json:"content,omitempty"`
+	ToolCalls   []ToolCall        `json:"tool_calls,omitempty"`
+	ToolCallID  string            `json:"tool_call_id,omitempty"`
+	ToolOutcome *ToolOutcome      `json:"tool_outcome,omitempty"`
+	ToolDiffs   []FileDiff        `json:"tool_diffs,omitempty"`
+	Compaction  *CompactionRecord `json:"compaction,omitempty"`
+	Name        string            `json:"name,omitempty"`
+	Type        MessageType       `json:"type,omitempty"`
+	Metadata    map[string]any    `json:"metadata,omitempty"`
 	// CacheControl is an optional Anthropic cache_control marker for prompt caching.
 	// When set, providers that support caching (e.g. Anthropic) will add cache_control
 	// breakpoints to the corresponding content blocks.
@@ -72,6 +110,19 @@ func (m Message) IsStandard() bool {
 // affect the original.
 func (m Message) Clone() Message {
 	cp := m
+	cp.ToolDiffs = cloneFileDiffs(m.ToolDiffs)
+	if m.ToolOutcome != nil {
+		outcome := *m.ToolOutcome
+		cp.ToolOutcome = &outcome
+	}
+	if m.Compaction != nil {
+		record := *m.Compaction
+		cp.Compaction = &record
+	}
+	if m.CacheControl != nil {
+		marker := *m.CacheControl
+		cp.CacheControl = &marker
+	}
 	if len(m.ToolCalls) > 0 {
 		cp.ToolCalls = make([]ToolCall, len(m.ToolCalls))
 		copy(cp.ToolCalls, m.ToolCalls)
@@ -79,6 +130,9 @@ func (m Message) Clone() Message {
 	if len(m.Blocks) > 0 {
 		cp.Blocks = make([]ContentBlock, len(m.Blocks))
 		copy(cp.Blocks, m.Blocks)
+		for i := range cp.Blocks {
+			cp.Blocks[i].Audience = append([]Role(nil), m.Blocks[i].Audience...)
+		}
 	}
 	if len(m.Metadata) > 0 {
 		cp.Metadata = deepCopyMap(m.Metadata)
@@ -104,6 +158,10 @@ func deepCopyAny(v any) any {
 			cp[i] = deepCopyAny(elem)
 		}
 		return cp
+	case []string:
+		return append([]string(nil), val...)
+	case []byte:
+		return append([]byte(nil), val...)
 	default:
 		return v
 	}
@@ -118,6 +176,12 @@ type ConvertToLLMFunc func(msgs []Message) []Message
 func DefaultConvertToLLM(msgs []Message) []Message {
 	out := make([]Message, 0, len(msgs))
 	for _, msg := range msgs {
+		msg.ToolDiffs = nil
+		projected := forModelAudience(msg)
+		if len(msg.Blocks) != len(projected.Blocks) && projected.Content == "" && len(projected.Blocks) == 0 && len(projected.ToolCalls) == 0 {
+			continue
+		}
+		msg = projected
 		if msg.IsStandard() {
 			if len(msg.Blocks) > 0 {
 				msg = MessageCollapseForLLM(msg, false)
@@ -175,10 +239,11 @@ func NormalizeToolCallHistory(msgs []Message) []Message {
 				continue
 			}
 			out = append(out, Message{
-				Role:       RoleTool,
-				ToolCallID: call.ID,
-				Name:       call.Name,
-				Content:    fmt.Sprintf("Tool call %s was interrupted before it produced a result.", call.Name),
+				Role:        RoleTool,
+				ToolCallID:  call.ID,
+				Name:        call.Name,
+				Content:     fmt.Sprintf("Tool call %s was interrupted before it produced a result.", call.Name),
+				ToolOutcome: &ToolOutcome{Status: ToolOutcomeCancelled},
 			})
 		}
 	}

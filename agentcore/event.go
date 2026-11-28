@@ -18,25 +18,29 @@ import (
 type EventType string
 
 const (
-	EventAgentStart         EventType = "agent_start"
-	EventAgentEnd           EventType = "agent_end"
-	EventAgentError         EventType = "agent_error"
-	EventSkillLoaded        EventType = "skill_loaded"
-	EventSkillsReloaded     EventType = "skills_reloaded"
-	EventTurnStart          EventType = "turn_start"
-	EventTurnEnd            EventType = "turn_end"
-	EventMessageDelta       EventType = "message_delta"
-	EventMessageReset       EventType = "message_reset"
-	EventModelFailover      EventType = "model_failover"
-	EventToolCallStart      EventType = "tool_call_start"
-	EventToolCallEnd        EventType = "tool_call_end"
-	EventHandoffStart       EventType = "handoff_start"
-	EventHandoffEnd         EventType = "handoff_end"
-	EventCompactionStart    EventType = "compaction_start"
-	EventCompactionEnd      EventType = "compaction_end"
-	EventAutoRetry          EventType = "auto_retry"
-	EventAgentInterrupt     EventType = "agent_interrupt"
-	EventRepetitionRecovery EventType = "repetition_recovery"
+	EventAgentStart          EventType = "agent_start"
+	EventAgentEnd            EventType = "agent_end"
+	EventAgentError          EventType = "agent_error"
+	EventSkillLoaded         EventType = "skill_loaded"
+	EventSkillsReloaded      EventType = "skills_reloaded"
+	EventTurnStart           EventType = "turn_start"
+	EventTurnEnd             EventType = "turn_end"
+	EventMessageDelta        EventType = "message_delta"
+	EventMessageReset        EventType = "message_reset"
+	EventModelOutputAccepted EventType = "model_output_accepted"
+	EventToolResultAccepted  EventType = "tool_result_accepted"
+	EventModelFailover       EventType = "model_failover"
+	EventObservedUsage       EventType = "observed_usage"
+	EventToolCallStart       EventType = "tool_call_start"
+	EventToolCallEnd         EventType = "tool_call_end"
+	EventHandoffStart        EventType = "handoff_start"
+	EventHandoffEnd          EventType = "handoff_end"
+	EventCompactionStart     EventType = "compaction_start"
+	EventCompactionEnd       EventType = "compaction_end"
+	EventCompactionFailed    EventType = "compaction_failed"
+	EventAutoRetry           EventType = "auto_retry"
+	EventAgentInterrupt      EventType = "agent_interrupt"
+	EventRepetitionRecovery  EventType = "repetition_recovery"
 )
 
 // Event is the common interface for all agent lifecycle events.
@@ -168,11 +172,29 @@ type TurnEndEvent struct {
 	Usage TokenUsage `json:"usage"`
 }
 
+// ObservedUsageEvent is emitted once per actual provider invocation, including
+// rejected output and failed responses with observed usage.
+type ObservedUsageEvent struct {
+	baseEvent
+	Model string     `json:"model"`
+	Usage TokenUsage `json:"usage"`
+}
+
 type MessageDeltaEvent struct {
 	baseEvent
 	Delta     string    `json:"delta"`
 	Kind      BlockKind `json:"kind,omitempty"`
 	AttemptID string    `json:"attempt_id,omitempty"`
+	MessageID string    `json:"message_id,omitempty"`
+	// BlockIndex identifies the ordinal of a thinking block within the message.
+	BlockIndex int `json:"block_index,omitempty"`
+}
+
+// ToolResultAcceptedEvent carries the final result admitted to conversation
+// state, after lifecycle hooks, output processing and artifact offloading.
+type ToolResultAcceptedEvent struct {
+	baseEvent
+	Message Message `json:"message"`
 }
 
 // MessageResetEvent retracts all deltas emitted for one failed streaming
@@ -182,6 +204,14 @@ type MessageResetEvent struct {
 	baseEvent
 	AttemptID string `json:"attempt_id"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+// ModelOutputAcceptedEvent publishes only output admitted to conversation
+// history, after retries and lifecycle validation and before tool execution.
+type ModelOutputAcceptedEvent struct {
+	baseEvent
+	Message      Message `json:"message"`
+	FinishReason string  `json:"finish_reason,omitempty"`
 }
 
 // ModelFailoverEvent reports a switch to an alternate provider/model target.
@@ -202,11 +232,12 @@ type ToolCallStartEvent struct {
 
 type ToolCallEndEvent struct {
 	baseEvent
-	ToolCallID string        `json:"tool_call_id"`
-	ToolName   string        `json:"tool_name"`
-	Result     string        `json:"result"`
-	Err        error         `json:"error,omitempty"`
-	Duration   time.Duration `json:"duration"`
+	ToolCallID string         `json:"tool_call_id"`
+	ToolName   string         `json:"tool_name"`
+	Result     string         `json:"result"`
+	Blocks     []ContentBlock `json:"blocks,omitempty"`
+	Err        error          `json:"error,omitempty"`
+	Duration   time.Duration  `json:"duration"`
 }
 
 type HandoffStartEvent struct {
@@ -227,15 +258,29 @@ type HandoffEndEvent struct {
 
 type CompactionStartEvent struct {
 	baseEvent
-	TokensBefore  int64 `json:"tokens_before"`
-	ContextWindow int64 `json:"context_window"`
+	CompactionID  string `json:"compaction_id,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	TokensBefore  int64  `json:"tokens_before"`
+	ContextWindow int64  `json:"context_window"`
 }
 
 type CompactionEndEvent struct {
 	baseEvent
+	CompactionID string        `json:"compaction_id,omitempty"`
+	Reason       string        `json:"reason,omitempty"`
+	Summary      string        `json:"summary,omitempty"`
 	TokensBefore int64         `json:"tokens_before"`
 	TokensAfter  int64         `json:"tokens_after"`
 	MessagesCut  int64         `json:"messages_cut"`
+	Duration     time.Duration `json:"duration"`
+}
+
+type CompactionFailedEvent struct {
+	baseEvent
+	CompactionID string        `json:"compaction_id"`
+	Reason       string        `json:"reason"`
+	Error        string        `json:"error"`
+	Cancelled    bool          `json:"cancelled,omitempty"`
 	Duration     time.Duration `json:"duration"`
 }
 
@@ -293,29 +338,31 @@ func (e *AgentErrorEvent) UnmarshalJSON(data []byte) error {
 
 func (e ToolCallEndEvent) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Type       EventType     `json:"type"`
-		Timestamp  time.Time     `json:"timestamp"`
-		RunInfo    *RunInfo      `json:"run_info,omitempty"`
-		ToolCallID string        `json:"tool_call_id"`
-		ToolName   string        `json:"tool_name"`
-		Result     string        `json:"result"`
-		Duration   time.Duration `json:"duration"`
-		Error      string        `json:"error,omitempty"`
-		ErrorType  string        `json:"error_type,omitempty"`
-	}{e.Kind, e.At, e.Run, e.ToolCallID, e.ToolName, e.Result, e.Duration, util.ErrorString(e.Err), errorType(e.Err)})
+		Type       EventType      `json:"type"`
+		Timestamp  time.Time      `json:"timestamp"`
+		RunInfo    *RunInfo       `json:"run_info,omitempty"`
+		ToolCallID string         `json:"tool_call_id"`
+		ToolName   string         `json:"tool_name"`
+		Result     string         `json:"result"`
+		Blocks     []ContentBlock `json:"blocks,omitempty"`
+		Duration   time.Duration  `json:"duration"`
+		Error      string         `json:"error,omitempty"`
+		ErrorType  string         `json:"error_type,omitempty"`
+	}{e.Kind, e.At, e.Run, e.ToolCallID, e.ToolName, e.Result, e.Blocks, e.Duration, util.ErrorString(e.Err), errorType(e.Err)})
 }
 
 func (e *ToolCallEndEvent) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type       EventType     `json:"type"`
-		Timestamp  time.Time     `json:"timestamp"`
-		RunInfo    *RunInfo      `json:"run_info,omitempty"`
-		ToolCallID string        `json:"tool_call_id"`
-		ToolName   string        `json:"tool_name"`
-		Result     string        `json:"result"`
-		Duration   time.Duration `json:"duration"`
-		Error      string        `json:"error,omitempty"`
-		ErrorType  string        `json:"error_type,omitempty"`
+		Type       EventType      `json:"type"`
+		Timestamp  time.Time      `json:"timestamp"`
+		RunInfo    *RunInfo       `json:"run_info,omitempty"`
+		ToolCallID string         `json:"tool_call_id"`
+		ToolName   string         `json:"tool_name"`
+		Result     string         `json:"result"`
+		Blocks     []ContentBlock `json:"blocks,omitempty"`
+		Duration   time.Duration  `json:"duration"`
+		Error      string         `json:"error,omitempty"`
+		ErrorType  string         `json:"error_type,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -326,6 +373,7 @@ func (e *ToolCallEndEvent) UnmarshalJSON(data []byte) error {
 	e.ToolCallID = raw.ToolCallID
 	e.ToolName = raw.ToolName
 	e.Result = raw.Result
+	e.Blocks = raw.Blocks
 	e.Duration = raw.Duration
 	if raw.Error != "" {
 		e.Err = reconstructError(raw.Error, raw.ErrorType)

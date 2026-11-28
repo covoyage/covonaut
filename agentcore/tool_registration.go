@@ -22,10 +22,11 @@ type stepTool struct {
 }
 
 type toolRegistrationStep struct {
-	mu       sync.RWMutex
-	registry *Registry
-	tools    map[string]stepTool
-	closed   bool
+	mu               sync.RWMutex
+	registry         *Registry
+	tools            map[string]stepTool
+	closed           bool
+	modelDefinitions map[string]ToolDefinition
 }
 
 type toolStepContextKey struct{}
@@ -68,6 +69,7 @@ func (step *toolRegistrationStep) close() {
 	defer step.mu.Unlock()
 	step.closed = true
 	step.tools = nil
+	step.modelDefinitions = nil
 }
 
 // This check is dispatch admission, not a lock held across user code. Calls
@@ -203,4 +205,36 @@ func (a *Agent) ToolDefinitionsForContext(ctx context.Context) ([]ToolDefinition
 		return step.definitions()
 	}
 	return a.registry.Definitions(), nil
+}
+
+func (step *toolRegistrationStep) setModelDefinitions(definitions []ToolDefinition) {
+	step.mu.Lock()
+	defer step.mu.Unlock()
+	if step.closed {
+		return
+	}
+	step.modelDefinitions = make(map[string]ToolDefinition, len(definitions))
+	for _, definition := range definitions {
+		if definition.Parameters != nil {
+			definition.Parameters = cloneToolSchema(reflect.ValueOf(definition.Parameters)).Interface().(map[string]any)
+		}
+		step.modelDefinitions[definition.Name] = definition
+	}
+}
+
+func (a *Agent) ModelToolDefinitionForContext(ctx context.Context, name string) (ToolDefinition, bool) {
+	step := toolStepFromContext(ctx, a.registry)
+	if step == nil {
+		return ToolDefinition{}, false
+	}
+	step.mu.RLock()
+	defer step.mu.RUnlock()
+	if step.closed {
+		return ToolDefinition{}, false
+	}
+	definition, found := step.modelDefinitions[name]
+	if found && definition.Parameters != nil {
+		definition.Parameters = cloneToolSchema(reflect.ValueOf(definition.Parameters)).Interface().(map[string]any)
+	}
+	return definition, found
 }

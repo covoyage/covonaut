@@ -3,10 +3,13 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,14 +17,21 @@ import (
 )
 
 type sessionState struct {
-	SessionID string
-	Agent     AgentInstance
-	CWD       string
-	Model     string
-	Mode      string
+	SessionID             string
+	Agent                 AgentInstance
+	CWD                   string
+	Model                 string
+	Mode                  string
+	Title                 string
+	UpdatedAt             string
+	Effort                string
+	AdditionalDirectories []string
+	options               json.RawMessage
 
 	cancel  context.CancelFunc
 	running bool
+	closing bool
+	done    chan struct{}
 	mu      sync.Mutex
 }
 
@@ -40,8 +50,9 @@ func (s *sessionState) Cancel() {
 }
 
 type SessionManager struct {
-	sessions map[string]*sessionState
-	mu       sync.RWMutex
+	sessions    map[string]*sessionState
+	mu          sync.RWMutex
+	lifecycleMu sync.Mutex
 
 	agentFactory AgentFactory
 	sessionStore SessionStore
@@ -77,22 +88,31 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 }
 
 func (sm *SessionManager) CreateSession(cwd, sessionID string) (*sessionState, error) {
+	return sm.CreateSessionWithOptions(context.Background(), cwd, sessionID, nil)
+}
+
+func (sm *SessionManager) CreateSessionWithOptions(ctx context.Context, cwd, sessionID string, options json.RawMessage) (*sessionState, error) {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
 	if cwd == "" {
 		cwd = "."
 	}
 	absCWD, err := filepath.Abs(cwd)
 	if err != nil {
-		absCWD = cwd
+		return nil, fmt.Errorf("resolve session cwd: %w", err)
 	}
 
 	if sessionID == "" {
 		sessionID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}
+	if sm.GetSession(sessionID) != nil {
+		return nil, fmt.Errorf("session %s already exists", sessionID)
+	}
 
 	model := sm.agentFactory.DefaultModel()
 	mode := sm.agentFactory.DefaultMode()
 
-	agent, err := sm.agentFactory.CreateAgent(context.Background(), sessionID, absCWD, model, mode)
+	agent, err := sm.createAgent(ctx, sessionID, absCWD, model, mode, options, false)
 	if err != nil {
 		return nil, fmt.Errorf("create agent: %w", err)
 	}
@@ -103,18 +123,26 @@ func (sm *SessionManager) CreateSession(cwd, sessionID string) (*sessionState, e
 		CWD:       absCWD,
 		Model:     agent.Model(),
 		Mode:      agent.Mode(),
+		Title:     filepath.Base(absCWD),
+		options:   append(json.RawMessage(nil), options...),
+	}
+	if err := applySessionOptions(ctx, state, options); err != nil {
+		closeSessionAgent(agent)
+		return nil, err
 	}
 
+	if err := sm.saveSessionMeta(state); err != nil {
+		closeSessionAgent(agent)
+		return nil, err
+	}
 	sm.mu.Lock()
 	if prev, ok := sm.sessions[sessionID]; ok {
 		if prev.Agent != nil && prev.Agent.Core() != nil {
-			prev.Agent.Core().Close()
+			closeSessionAgent(prev.Agent)
 		}
 	}
 	sm.sessions[sessionID] = state
 	sm.mu.Unlock()
-
-	sm.saveSessionMeta(state)
 
 	sm.logger.Info("Created ACP session", "session_id", sessionID, "cwd", absCWD)
 	return state, nil
@@ -136,7 +164,9 @@ func (sm *SessionManager) UpdateCWD(sessionID, cwd string) *sessionState {
 		absCWD = cwd
 	}
 	state.CWD = absCWD
-	sm.saveSessionMeta(state)
+	if err := sm.saveSessionMeta(state); err != nil {
+		sm.logger.Error("persist session cwd", "error", err)
+	}
 	return state
 }
 
@@ -146,8 +176,7 @@ func (sm *SessionManager) UpdateModel(sessionID, model string) error {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
 	state.Model = model
-	sm.saveSessionMeta(state)
-	return nil
+	return sm.saveSessionMeta(state)
 }
 
 func (sm *SessionManager) UpdateMode(sessionID, mode string) error {
@@ -156,8 +185,7 @@ func (sm *SessionManager) UpdateMode(sessionID, mode string) error {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
 	state.Mode = mode
-	sm.saveSessionMeta(state)
-	return nil
+	return sm.saveSessionMeta(state)
 }
 
 func (sm *SessionManager) SetRunning(sessionID string, cancel context.CancelFunc) {
@@ -171,6 +199,31 @@ func (sm *SessionManager) SetRunning(sessionID string, cancel context.CancelFunc
 	state.running = true
 	state.cancel = cancel
 	state.mu.Unlock()
+}
+
+func (sm *SessionManager) beginPrompt(sessionID string, cancel context.CancelFunc) (*sessionState, func(), error) {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	state := sm.GetSession(sessionID)
+	if state == nil {
+		return nil, nil, ErrSessionNotFound
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.running || state.closing {
+		return nil, nil, fmt.Errorf("session already running or closing")
+	}
+	done := make(chan struct{})
+	state.running, state.cancel, state.done = true, cancel, done
+	var once sync.Once
+	return state, func() {
+		once.Do(func() {
+			state.mu.Lock()
+			state.running, state.cancel, state.done = false, nil, nil
+			close(done)
+			state.mu.Unlock()
+		})
+	}, nil
 }
 
 func (sm *SessionManager) SetIdle(sessionID string) {
@@ -187,21 +240,34 @@ func (sm *SessionManager) SetIdle(sessionID string) {
 }
 
 func (sm *SessionManager) ForkSession(sessionID, cwd string) (*sessionState, error) {
-	original := sm.GetSession(sessionID)
-	if original == nil {
-		return nil, fmt.Errorf("session %s not found", sessionID)
-	}
-
-	state, err := sm.CreateSession(cwd, "")
-	if err != nil {
-		return nil, err
-	}
-
-	sm.logger.Info("Forked ACP session", "from", sessionID, "to", state.SessionID)
-	return state, nil
+	return sm.ForkSessionWithOptions(context.Background(), sessionID, cwd, nil)
 }
 
 func (sm *SessionManager) ListSessions(cwd string) []SessionInfo {
+	sessions, err := sm.ListSessionsContext(context.Background(), cwd)
+	if err != nil {
+		sm.logger.Error("list ACP sessions", "error", err)
+	}
+	return sessions
+}
+
+func (sm *SessionManager) ListSessionsContext(ctx context.Context, cwd string) ([]SessionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var metas []SessionMeta
+	if store, ok := sm.sessionStore.(SessionListStore); ok {
+		var err error
+		metas, err = store.ListSessionsContext(ctx, cwd)
+		if err != nil {
+			return nil, fmt.Errorf("load ACP session index: %w", err)
+		}
+	} else {
+		metas = sm.sessionStore.ListSessions(cwd)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sm.mu.RLock()
 	active := make(map[string]SessionInfo, len(sm.sessions))
 	for id, state := range sm.sessions {
@@ -209,46 +275,125 @@ func (sm *SessionManager) ListSessions(cwd string) []SessionInfo {
 			continue
 		}
 		active[id] = SessionInfo{
-			SessionID: id,
-			CWD:       state.CWD,
-			Title:     filepath.Base(state.CWD),
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			SessionID:             id,
+			CWD:                   state.CWD,
+			Title:                 state.Title,
+			UpdatedAt:             state.UpdatedAt,
+			AdditionalDirectories: append([]string(nil), state.AdditionalDirectories...),
 		}
 	}
 	sm.mu.RUnlock()
 
 	result := make([]SessionInfo, 0, len(active))
-	for _, meta := range sm.sessionStore.ListSessions(cwd) {
+	for _, meta := range metas {
+		if cwd != "" && meta.CWD != cwd {
+			continue
+		}
 		if _, loaded := active[meta.SessionID]; loaded {
 			continue
 		}
 		result = append(result, SessionInfo{
-			SessionID: meta.SessionID,
-			CWD:       meta.CWD,
-			Title:     meta.Title,
-			UpdatedAt: meta.UpdatedAt,
+			SessionID:             meta.SessionID,
+			CWD:                   meta.CWD,
+			Title:                 meta.Title,
+			UpdatedAt:             meta.UpdatedAt,
+			AdditionalDirectories: append([]string(nil), meta.AdditionalDirectories...),
 		})
 	}
 	for _, info := range active {
 		result = append(result, info)
 	}
-	return result
+	return result, nil
 }
 
 func (sm *SessionManager) RestoreSession(sessionID string) (*sessionState, error) {
+	return sm.RestoreSessionWithOptions(context.Background(), sessionID, "", nil)
+}
+
+func (sm *SessionManager) RestoreSessionWithOptions(ctx context.Context, sessionID, cwd string, options json.RawMessage) (*sessionState, error) {
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	return sm.restoreSession(ctx, sessionID, cwd, options)
+}
+
+func (sm *SessionManager) restoreSession(ctx context.Context, sessionID, cwd string, options json.RawMessage) (*sessionState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
 	if state, ok := sm.sessions[sessionID]; ok {
+		if state.IsRunning() {
+			return nil, fmt.Errorf("session is running")
+		}
+		if err := checkSessionCWD(state.CWD, cwd); err != nil {
+			return nil, err
+		}
+		options, err := optionsWithEffort(options, state.Effort)
+		if err != nil {
+			return nil, err
+		}
+		equal, err := sm.optionsEqual(state.options, options)
+		if err != nil {
+			return nil, err
+		}
+		if !equal {
+			factory, ok := sm.agentFactory.(SessionRestoreFactory)
+			if !ok {
+				return nil, fmt.Errorf("agent cannot reconnect changed session configuration")
+			}
+			if err := sm.saveHistory(ctx, state); err != nil {
+				return nil, fmt.Errorf("save history before reconnecting session: %w", err)
+			}
+			replacement, err := factory.RestoreAgentWithOptions(ctx, state.SessionID, state.CWD, state.Model, state.Mode, options)
+			if err != nil {
+				return nil, fmt.Errorf("reconnect session configuration: %w", err)
+			}
+			if err := validateRestoredAgent(replacement); err != nil {
+				closeSessionAgent(replacement)
+				return nil, err
+			}
+			prepared := &sessionState{SessionID: state.SessionID, Agent: replacement, CWD: state.CWD, Model: replacement.Model(), Mode: replacement.Mode()}
+			prepared.Title = state.Title
+			if err := applySessionOptions(ctx, prepared, options); err != nil {
+				closeSessionAgent(replacement)
+				return nil, err
+			}
+			if err := sm.saveSessionMeta(prepared); err != nil {
+				closeSessionAgent(replacement)
+				return nil, err
+			}
+			old := state.Agent
+			state.Agent, state.options = replacement, append(json.RawMessage(nil), options...)
+			state.Effort, state.AdditionalDirectories = prepared.Effort, prepared.AdditionalDirectories
+			state.Model, state.Mode = prepared.Model, prepared.Mode
+			state.UpdatedAt = prepared.UpdatedAt
+			closeSessionAgent(old)
+		}
+		restoreMessageIDs(state.SessionID, state.Agent)
 		return state, nil
 	}
 
 	meta, err := sm.sessionStore.LoadSessionMeta(sessionID)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.Join(ErrSessionNotFound, err)
+		}
+		return nil, err
+	}
+	if meta.SessionID != sessionID {
+		return nil, fmt.Errorf("persisted session identity mismatch")
+	}
+	if err := checkSessionCWD(meta.CWD, cwd); err != nil {
 		return nil, err
 	}
 
-	agent, err := sm.agentFactory.CreateAgent(context.Background(), meta.SessionID, meta.CWD, meta.Model, meta.Mode)
+	options, err = optionsWithEffort(options, meta.Effort)
+	if err != nil {
+		return nil, err
+	}
+	agent, err := sm.createAgent(ctx, meta.SessionID, meta.CWD, meta.Model, meta.Mode, options, true)
 	if err != nil {
 		return nil, fmt.Errorf("restore session %s: %w", sessionID, err)
 	}
@@ -259,52 +404,151 @@ func (sm *SessionManager) RestoreSession(sessionID string) (*sessionState, error
 		CWD:       meta.CWD,
 		Model:     agent.Model(),
 		Mode:      agent.Mode(),
+		Title:     meta.Title,
+		options:   append(json.RawMessage(nil), options...),
+	}
+	if err := applySessionOptions(ctx, state, options); err != nil {
+		closeSessionAgent(agent)
+		return nil, err
+	}
+	if err := sm.saveSessionMeta(state); err != nil {
+		closeSessionAgent(agent)
+		return nil, err
 	}
 
 	sm.sessions[sessionID] = state
+	restoreMessageIDs(state.SessionID, state.Agent)
 	sm.logger.Info("restored session from disk", "session_id", sessionID)
 	return state, nil
 }
 
 func (sm *SessionManager) Cleanup() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	for id, state := range sm.sessions {
-		state.mu.Lock()
-		cancel := state.cancel
-		state.cancel = nil
-		state.running = false
-		state.mu.Unlock()
-		if cancel != nil {
-			cancel()
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	sm.mu.RLock()
+	states := make([]*sessionState, 0, len(sm.sessions))
+	for _, state := range sm.sessions {
+		states = append(states, state)
+	}
+	sm.mu.RUnlock()
+	for _, state := range states {
+		if err := waitSession(context.Background(), state); err != nil {
+			sm.logger.Error("join session", "error", err)
 		}
-		if closer, ok := state.Agent.(interface{ Close() }); ok {
-			closer.Close()
-		} else if state.Agent != nil && state.Agent.Core() != nil {
-			state.Agent.Core().Close()
+		if err := sm.saveHistory(context.Background(), state); err != nil {
+			sm.logger.Debug("save session at shutdown", "error", err)
 		}
-		delete(sm.sessions, id)
+		closeSessionAgent(state.Agent)
+		sm.mu.Lock()
+		delete(sm.sessions, state.SessionID)
+		sm.mu.Unlock()
 	}
 }
 
-func (sm *SessionManager) saveSessionMeta(state *sessionState) {
+func (sm *SessionManager) saveSessionMeta(state *sessionState) error {
 	meta := SessionMeta{
-		SessionID: state.SessionID,
-		CWD:       state.CWD,
-		Model:     state.Model,
-		Mode:      state.Mode,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		SessionID:             state.SessionID,
+		CWD:                   state.CWD,
+		Model:                 state.Model,
+		Mode:                  state.Mode,
+		Title:                 state.Title,
+		Effort:                state.Effort,
+		AdditionalDirectories: append([]string(nil), state.AdditionalDirectories...),
+		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := sm.sessionStore.SaveSessionMeta(meta); err != nil {
 		sm.logger.Error("failed to save session meta", "err", err)
+		return fmt.Errorf("persist ACP session metadata: %w", err)
+	}
+	state.UpdatedAt = meta.UpdatedAt
+	return nil
+}
+
+func (sm *SessionManager) createAgent(ctx context.Context, id, cwd, model, mode string, options json.RawMessage, restore bool) (AgentInstance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if restore {
+		if factory, ok := sm.agentFactory.(SessionRestoreFactory); ok {
+			agent, err := factory.RestoreAgentWithOptions(ctx, id, cwd, model, mode, options)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateRestoredAgent(agent); err != nil {
+				closeSessionAgent(agent)
+				return nil, err
+			}
+			return agent, nil
+		}
+	}
+	if factory, ok := sm.agentFactory.(SessionOptionsFactory); ok {
+		return factory.CreateAgentWithOptions(ctx, id, cwd, model, mode, options)
+	}
+	if len(options) != 0 {
+		return nil, fmt.Errorf("agent does not support host session configuration")
+	}
+	return sm.agentFactory.CreateAgent(ctx, id, cwd, model, mode)
+}
+
+func validateRestoredAgent(agent AgentInstance) error {
+	messages := agent.Core().State().Messages()
+	if err := validateReplayToolOutcomes(messages); err != nil {
+		return err
+	}
+	if err := validateReplayCompactions(messages); err != nil {
+		return err
+	}
+	return restorePromptAudiences(agent)
+}
+
+func checkSessionCWD(stored, requested string) error {
+	if requested == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(requested)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(stored) != abs {
+		return fmt.Errorf("session cwd mismatch: start a new session for a different workspace")
+	}
+	return nil
+}
+
+func (sm *SessionManager) optionsEqual(a, b json.RawMessage) (bool, error) {
+	if factory, ok := sm.agentFactory.(interface {
+		SessionOptionsEqual(json.RawMessage, json.RawMessage) (bool, error)
+	}); ok {
+		return factory.SessionOptionsEqual(a, b)
+	}
+	var left, right any
+	if len(a) > 0 {
+		if err := json.Unmarshal(a, &left); err != nil {
+			return false, err
+		}
+	}
+	if len(b) > 0 {
+		if err := json.Unmarshal(b, &right); err != nil {
+			return false, err
+		}
+	}
+	return reflect.DeepEqual(left, right), nil
+}
+
+func closeSessionAgent(agent AgentInstance) {
+	if closer, ok := agent.(interface{ Close() }); ok {
+		closer.Close()
+	} else if agent != nil && agent.Core() != nil {
+		agent.Core().Close()
 	}
 }
+
+var ErrSessionNotFound = errors.New("ACP session not found")
 
 type noopStore struct{}
 
 func (n *noopStore) LoadSessionMeta(sessionID string) (SessionMeta, error) {
-	return SessionMeta{}, fmt.Errorf("session %s not found", sessionID)
+	return SessionMeta{}, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 }
 
 func (n *noopStore) SaveSessionMeta(meta SessionMeta) error {
@@ -336,98 +580,200 @@ func EnsureHomeDir(homeDir string) (string, error) {
 // handlers accumulate and each new prompt re-notifies through stale closures
 // bound to the previous prompt's notify channel.
 func RegisterEventListeners(sessionID string, core *agentcore.Agent, notify func(method string, params any)) (unregister func()) {
+	return registerEventListeners(sessionID, core, "", notify)
+}
+
+func registerEventListeners(sessionID string, core *agentcore.Agent, cwd string, notify func(string, any)) func() {
 	unsubs := make([]func(), 0, 4)
+	var toolMu sync.Mutex
+	calls := make(map[string]agentcore.ToolCall)
+	started := make(map[string]bool)
 	unsubs = append(unsubs, core.On(agentcore.EventToolCallStart, func(e agentcore.Event) {
 		ev, ok := e.(*agentcore.ToolCallStartEvent)
 		if !ok {
 			return
 		}
-		kind := ToolKind(ev.ToolCall.Name)
-		args := parseToolArgs(ev.ToolCall.Arguments)
-		title := BuildToolTitle(ev.ToolCall.Name, args)
+		toolMu.Lock()
+		calls[ev.ToolCall.ID] = ev.ToolCall
+		started[ev.ToolCall.ID] = true
+		toolMu.Unlock()
 		notify("session/update", SessionNotification{
 			SessionID: sessionID,
-			Update: SessionUpdate{
-				SessionUpdate: "tool_call",
-				ToolCallID:    ev.ToolCall.ID,
-				Title:         title,
-				Kind:          kind,
-				Status:        "in_progress",
-				RawInput:      args,
-			},
+			Update:    toolStartUpdate(cwd, ev.ToolCall),
 		})
 	}))
 
-	unsubs = append(unsubs, core.On(agentcore.EventToolCallEnd, func(e agentcore.Event) {
-		ev, ok := e.(*agentcore.ToolCallEndEvent)
-		if !ok {
+	unsubs = append(unsubs, core.On(agentcore.EventToolResultAccepted, func(e agentcore.Event) {
+		ev, ok := e.(*agentcore.ToolResultAcceptedEvent)
+		if !ok || ev.Message.Role != agentcore.RoleTool {
 			return
 		}
-		kind := ToolKind(ev.ToolName)
-		status := "completed"
-		if ev.Err != nil {
-			status = "error"
+		message := ev.Message
+		status, err := replayToolStatus(message)
+		if err != nil {
+			slog.Error("publish ACP tool outcome", "error", err)
+			return
+		}
+		toolMu.Lock()
+		call, found := calls[message.ToolCallID]
+		wasStarted := started[message.ToolCallID]
+		delete(calls, message.ToolCallID)
+		delete(started, message.ToolCallID)
+		toolMu.Unlock()
+		if !found {
+			call = agentcore.ToolCall{ID: message.ToolCallID, Name: message.Name}
+		}
+		if !wasStarted {
+			update := toolStartUpdate(cwd, call)
+			update.Status = "pending"
+			notify("session/update", SessionNotification{SessionID: sessionID, Update: update})
+		}
+		detail := ""
+		if message.ToolOutcome != nil {
+			detail = message.ToolOutcome.Error
 		}
 		notify("session/update", SessionNotification{
 			SessionID: sessionID,
-			Update: SessionUpdate{
-				SessionUpdate: "tool_call_update",
-				ToolCallID:    ev.ToolCallID,
-				Title:         ev.ToolName,
-				Kind:          kind,
-				Status:        status,
-				RawOutput:     ev.Result,
-			},
+			Update:    toolResultUpdate(cwd, call, message, status, detail),
 		})
 	}))
 
+	var streamMu sync.Mutex
+	streamed := make(map[string]map[agentcore.BlockKind]bool)
 	unsubs = append(unsubs, core.On(agentcore.EventMessageDelta, func(e agentcore.Event) {
 		ev, ok := e.(*agentcore.MessageDeltaEvent)
+		if !ok || ev.Delta == "" {
+			return
+		}
+		kind, variant := ev.Kind, "agent_message_chunk"
+		if kind == "" {
+			kind = agentcore.BlockKindText
+		}
+		if kind == agentcore.BlockKindThinking {
+			variant = "agent_thought_chunk"
+		} else if kind != agentcore.BlockKindText {
+			return
+		}
+		streamMu.Lock()
+		key := ev.MessageID
+		if key == "" {
+			key = ev.AttemptID
+		}
+		if streamed[key] == nil {
+			streamed[key] = make(map[agentcore.BlockKind]bool)
+		}
+		streamed[key][kind] = true
+		streamMu.Unlock()
+		messageID := ev.MessageID
+		if kind == agentcore.BlockKindThinking {
+			messageID = reasoningMessageID(messageID, ev.BlockIndex)
+		}
+		notify("session/update", SessionNotification{SessionID: sessionID, Update: SessionUpdate{
+			SessionUpdate: variant, MessageID: messageID, Content: TextContentBlock{Type: "text", Text: ev.Delta},
+		}})
+	}))
+	unsubs = append(unsubs, core.On(agentcore.EventModelOutputAccepted, func(e agentcore.Event) {
+		ev, ok := e.(*agentcore.ModelOutputAcceptedEvent)
 		if !ok {
 			return
 		}
-		if ev.Kind == "thinking" {
-			notify("session/update", SessionNotification{
-				SessionID: sessionID,
-				Update: SessionUpdate{
-					SessionUpdate: "agent_thought_chunk",
-					Content:       TextContentBlock{Type: "text", Text: ev.Delta},
-				},
-			})
-		} else {
-			notify("session/update", SessionNotification{
-				SessionID: sessionID,
-				Update: SessionUpdate{
-					SessionUpdate: "agent_message_chunk",
-					Content:       TextContentBlock{Type: "text", Text: ev.Delta},
-				},
-			})
+		toolMu.Lock()
+		for _, call := range ev.Message.ToolCalls {
+			calls[call.ID] = call
 		}
+		toolMu.Unlock()
+		streamMu.Lock()
+		key := ev.Message.ID
+		if key == "" {
+			key = ev.Message.InvocationID
+		}
+		kinds := streamed[key]
+		delete(streamed, key)
+		streamMu.Unlock()
+		message := ev.Message.Clone()
+		if kinds[agentcore.BlockKindText] {
+			message.Content = ""
+		}
+		blocks := message.Blocks[:0]
+		for _, block := range message.Blocks {
+			if !kinds[block.Kind] {
+				blocks = append(blocks, block)
+			}
+		}
+		message.Blocks = blocks
+		publishMessageText(sessionID, message, notify)
 	}))
 
-	unsubs = append(unsubs, core.On(agentcore.EventMessageReset, func(e agentcore.Event) {
-		ev, ok := e.(*agentcore.MessageResetEvent)
-		if !ok {
-			return
-		}
-		notify("session/update", SessionNotification{
-			SessionID: sessionID,
-			Update: SessionUpdate{
-				SessionUpdate: "agent_message_chunk",
-				Content:       TextContentBlock{Type: "text", Text: ""},
-				Meta: map[string]any{"covonaut": map[string]any{
-					"type":       "message_reset",
-					"attempt_id": ev.AttemptID,
-					"reason":     ev.Reason,
-				}},
-			},
-		})
-	}))
-
+	var once sync.Once
 	return func() {
-		for _, u := range unsubs {
-			u()
+		once.Do(func() {
+			for _, u := range unsubs {
+				u()
+			}
+		})
+	}
+}
+
+func publishMessageText(sessionID string, message agentcore.Message, notify func(string, any)) {
+	variant := "agent_message_chunk"
+	if message.Role == agentcore.RoleUser {
+		if !publicUserMessage(message) {
+			return
 		}
+		variant = "user_message_chunk"
+		if publishPrompt(sessionID, message, notify) {
+			return
+		}
+	}
+	send := func(kind, id, text string) {
+		if text == "" {
+			return
+		}
+		notify("session/update", SessionNotification{SessionID: sessionID, Update: SessionUpdate{
+			SessionUpdate: kind, MessageID: id, Content: TextContentBlock{Type: "text", Text: text},
+		}})
+	}
+	hasText := false
+	reasoningIndex := 0
+	for _, block := range message.Blocks {
+		switch block.Kind {
+		case agentcore.BlockKindText:
+			hasText = true
+			send(variant, message.ID, block.Text)
+		case agentcore.BlockKindThinking:
+			if message.Role == agentcore.RoleAssistant {
+				send("agent_thought_chunk", reasoningMessageID(message.ID, reasoningIndex), block.Text)
+				reasoningIndex++
+			}
+		case agentcore.BlockKindImage:
+			if strings.HasPrefix(block.URL, "data:") {
+				parts := strings.SplitN(block.URL, ";base64,", 2)
+				if len(parts) == 2 {
+					notify("session/update", SessionNotification{SessionID: sessionID, Update: SessionUpdate{
+						SessionUpdate: variant, MessageID: message.ID, Content: ImageContentBlock{Type: "image", MIMEType: strings.TrimPrefix(parts[0], "data:"), Data: parts[1], URI: block.URI},
+					}})
+				}
+			} else if validURI(block.URL) {
+				notify("session/update", SessionNotification{SessionID: sessionID, Update: SessionUpdate{
+					SessionUpdate: variant, MessageID: message.ID, Content: map[string]any{"type": "resource_link", "uri": block.URL, "name": block.Name, "mimeType": block.MediaType},
+				}})
+			}
+		case agentcore.BlockKindResource, agentcore.BlockKindResourceLink:
+			content := map[string]any{"type": "resource_link", "uri": block.URI, "name": block.Name, "mimeType": block.MediaType}
+			if block.Kind == agentcore.BlockKindResource {
+				resource := map[string]any{"uri": block.URI, "mimeType": block.MediaType}
+				if block.Blob != "" {
+					resource["blob"] = block.Blob
+				} else {
+					resource["text"] = block.Text
+				}
+				content = map[string]any{"type": "resource", "resource": resource}
+			}
+			notify("session/update", SessionNotification{SessionID: sessionID, Update: SessionUpdate{SessionUpdate: variant, MessageID: message.ID, Content: content}})
+		}
+	}
+	if !hasText {
+		send(variant, message.ID, message.Content)
 	}
 }
 
@@ -444,6 +790,19 @@ func parseToolArgs(raw string) map[string]any {
 
 func ToolKind(name string) string {
 	kinds := map[string]string{
+		"read":               "read",
+		"read_image":         "read",
+		"write":              "edit",
+		"edit":               "edit",
+		"edit_block":         "edit",
+		"append_file":        "edit",
+		"apply_patch":        "edit",
+		"move":               "move",
+		"delete":             "delete",
+		"delete_file":        "delete",
+		"bash":               "execute",
+		"grep":               "search",
+		"glob":               "search",
 		"read_file":          "read",
 		"write_file":         "edit",
 		"patch":              "edit",
@@ -478,20 +837,51 @@ func ToolKind(name string) string {
 
 func BuildToolTitle(name string, args map[string]any) string {
 	switch name {
-	case "terminal":
+	case "terminal", "bash":
 		if cmd, ok := args["command"].(string); ok {
 			if len(cmd) > 80 {
 				cmd = cmd[:77] + "..."
 			}
-			return "terminal: " + cmd
+			return name + ": " + cmd
 		}
-	case "read_file":
-		return "read: " + fmt.Sprint(args["path"])
-	case "write_file":
+	case "read_file", "read", "read_image":
+		if path, ok := args["path"].(string); ok && path != "" {
+			return "read: " + path
+		}
+		if items, ok := args["paths"].([]any); ok {
+			var paths []string
+			for _, item := range items {
+				if path, ok := item.(string); ok && path != "" {
+					paths = append(paths, path)
+				}
+			}
+			if len(paths) > 0 {
+				return "read: " + strings.Join(paths, ", ")
+			}
+		}
+		return name
+	case "write_file", "write":
 		return "write: " + fmt.Sprint(args["path"])
+	case "edit_block", "edit":
+		path, _ := args["path"].(string)
+		if path == "" {
+			path, _ = args["file_path"].(string)
+		}
+		return "edit: " + path
+	case "append_file":
+		return "append: " + fmt.Sprint(args["file_path"])
+	case "apply_patch":
+		return "apply patch"
+	case "move":
+		return "move: " + fmt.Sprint(args["source"]) + " -> " + fmt.Sprint(args["dest"])
+	case "delete", "delete_file":
+		return "delete: " + fmt.Sprint(args["path"])
 	case "patch":
-		mode := fmt.Sprint(args["mode"])
+		mode, _ := args["mode"].(string)
 		path := fmt.Sprint(args["path"])
+		if mode == "" {
+			return "patch: " + path
+		}
 		return "patch (" + mode + "): " + path
 	case "search_files":
 		return "search: " + fmt.Sprint(args["pattern"])

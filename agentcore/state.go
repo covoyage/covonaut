@@ -17,13 +17,14 @@ const (
 
 // AgentState holds the mutable conversation state across turns.
 type AgentState struct {
-	mu             sync.RWMutex
-	status         Status
-	messages       []Message
-	turn           int64
-	pendingHandoff *PendingHandoff
-	totalUsage     TokenUsage
-	interrupt      *InterruptReason
+	mu              sync.RWMutex
+	status          Status
+	messages        []Message
+	messageRevision uint64
+	turn            int64
+	pendingHandoff  *PendingHandoff
+	totalUsage      TokenUsage
+	interrupt       *InterruptReason
 }
 
 func NewState() *AgentState {
@@ -55,6 +56,8 @@ func (s *AgentState) Messages() []Message {
 func (s *AgentState) AddMessage(m Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	m = m.Clone()
+	s.messageRevision++
 	if m.ID != "" {
 		for i := range s.messages {
 			if s.messages[i].ID == m.ID {
@@ -85,7 +88,8 @@ func (s *AgentState) HasSystemPrompt() bool {
 func (s *AgentState) ReplaceMessages(msgs []Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.messages = msgs
+	s.messages = cloneStateMessages(msgs)
+	s.messageRevision++
 }
 
 func (s *AgentState) Turn() int64 {
@@ -150,6 +154,10 @@ type StateSnapshot struct {
 func (s *AgentState) Snapshot() StateSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshotLocked()
+}
+
+func (s *AgentState) snapshotLocked() StateSnapshot {
 	msgs := make([]Message, len(s.messages))
 	for i, m := range s.messages {
 		msgs[i] = m.Clone()
@@ -157,6 +165,9 @@ func (s *AgentState) Snapshot() StateSnapshot {
 	ir := s.interrupt
 	if ir != nil {
 		c := *ir
+		if ir.Data != nil {
+			c.Data = deepCopyMap(ir.Data)
+		}
 		ir = &c
 	}
 	return StateSnapshot{
@@ -173,11 +184,15 @@ func (s *AgentState) Restore(snap StateSnapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.status = snap.Status
-	s.messages = snap.Messages
+	s.messages = cloneStateMessages(snap.Messages)
+	s.messageRevision++
 	s.turn = snap.Turn
 	s.totalUsage = snap.TotalUsage
 	if snap.InterruptReason != nil {
 		c := *snap.InterruptReason
+		if c.Data != nil {
+			c.Data = deepCopyMap(c.Data)
+		}
 		s.interrupt = &c
 	} else {
 		s.interrupt = nil

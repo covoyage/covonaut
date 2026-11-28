@@ -252,6 +252,12 @@ the call context; slow readers apply backpressure without dropped deltas. A
 provider or custom wrapper that ignores cancellation remains responsible for its
 own goroutines. Missing final usage is not estimated.
 
+### Shared provider failures and bounded recovery
+
+`NewHTTPProviderFailure` retains native status/subtype/Retry-After and `NormalizeProviderFailure` supplies the shared retry decision. Confirmed billing/quota exhaustion cannot retry or fail over, even through custom failover policy. Retry count and accumulated wait budget are shared across targets within a model step (defaults: 3 retries, 60 seconds); Retry-After is honored or explicitly refused when over budget.
+
+Hosts opt into empty-output recovery with `SetOutputRecoveryRetries` (the application selects 2). It reuses the same request/registration step, never replays earlier tools, rejects empty assistant history, and settles actual observed usage once per invocation. Explicit control/tool/structured/multimodal outputs remain valid; `RetryUnsafe` marks provider-owned effects that must not be replayed. Model-step definition snapshots are available through `ModelToolDefinitionForContext`; a full registry entry alone is not proof its schema was sent to the model.
+
 ### Step-scoped tool registrations
 
 Model steps capture complete local registration identities and detached schema/hook/concurrency metadata before selection and preparation. Replacing/removing/re-registering a name makes pending calls return `ErrStaleToolRegistration`, even for identical schemas or the same Tool pointer. Scheduling, hooks, middleware, validation and final dispatch use one binding; middleware cannot redirect an approved name. Already-admitted dispatches finish on their captured implementation and after-hooks. Nested `InvokeTool` calls inherit the step; standalone executor/host entries capture a fresh scope. Newly registered tools wait for the next step, and retained closed-step contexts return `ErrToolStepClosed` instead of silently adopting new registrations.
@@ -270,6 +276,12 @@ the host owns version validation and backend policy.
 failed tool calls. The executor, direct `InvokeTool` and model tool messages keep
 that payload with the real error, including cancellation after partial effects.
 Unmarked tool errors continue to discard incidental return values.
+
+### Prepared compaction publication
+
+`Agent.SetCompactionCommitter` opts ordinary `ForceCompact` (including automatic and overflow paths) into prepared publication. Its factory captures host/session identity before generation and returns a durable snapshot committer. Engines implement `PrepareCompaction` to return detached messages and a state-publication callback; built-in compressor/truncate engines support it. The compressor uses strict summary validation on a private engine copy, so failure cannot advance counters or install error-placeholder history.
+
+The Agent checks the history revision and holds its history lock while calling the committer; that callback must not re-enter Agent State. Storage failure leaves memory and engine state unchanged. Persistence success precedes memory publication and is not undone by later cancellation. History revisions detect ABA updates, and insertion/restoration copy message inputs. Without a configured committer the SDK retains its legacy standalone compaction contract; hosts requiring durability must opt in explicitly.
 
 ### Model transition preparation
 
@@ -831,12 +843,17 @@ Features:
 - Push notification webhooks
 - WebSocket transport
 
-## ACP (Agent Communication Protocol)
+## ACP (Agent Client Protocol)
 
-JSON-RPC based protocol for agent-to-agent communication, providing:
+Line-delimited JSON-RPC over stdio for editor-to-agent communication, providing:
 - `AgentFactory` / `AgentInstance` interfaces for creating and running agents by session
 - Session-based agent lifecycle management
 - Extensible auth provider support
+- Opt-in durable load/resume/fork/close/delete, directory grants, and thought-level selectors
+- Typed image/embedded-resource inputs and replay, with live text/thinking deltas
+
+See [ACP editor sessions](docs/integrations/acp.md) for capability contracts,
+permission boundaries, and persistence/reconnection behavior.
 
 ## AGUI (Agent GUI Events)
 

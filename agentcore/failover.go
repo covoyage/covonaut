@@ -1,6 +1,9 @@
 package agentcore
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // ModelTarget identifies one provider/model pair in a failover chain.
 type ModelTarget struct {
@@ -30,6 +33,13 @@ type ModelFailoverConfig struct {
 func (c *ModelFailoverConfig) shouldFailover(ctx context.Context, failure ModelFailoverContext) bool {
 	if c == nil || ctx.Err() != nil || IsInterrupt(failure.LastErr) || IsRepetitionLoopError(failure.LastErr) {
 		return false
+	}
+	var classified *ProviderFailure
+	if errors.As(NormalizeProviderFailure(failure.LastErr, 0), &classified) {
+		switch classified.reason {
+		case "billing", "retry_unsafe", "retry_budget_exhausted":
+			return false
+		}
 	}
 	if c.ShouldFailover != nil {
 		return c.ShouldFailover(ctx, failure)

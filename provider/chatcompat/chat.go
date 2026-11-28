@@ -93,6 +93,7 @@ type chatRequest struct {
 	PresencePenalty  *float64            `json:"presence_penalty,omitempty"`
 	MaxTokens        *int64              `json:"max_tokens,omitempty"`
 	ResponseFormat   *chatResponseFormat `json:"response_format,omitempty"`
+	ReasoningEffort  string              `json:"reasoning_effort,omitempty"`
 	StreamOptions    *streamOptions      `json:"stream_options,omitempty"`
 }
 
@@ -348,7 +349,7 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return nil, fmt.Errorf("api error (status %d): %s", httpResp.StatusCode, formatError(body))
+		return nil, agentcore.NewHTTPProviderFailure("", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	var chatResp chatResponse
@@ -410,7 +411,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
 		httpResp.Body.Close()
-		return nil, fmt.Errorf("api error (status %d): %s", httpResp.StatusCode, formatError(body))
+		return nil, agentcore.NewHTTPProviderFailure("", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	ch := make(chan agentcore.StreamDelta, 64)
@@ -522,11 +523,12 @@ func (p *Provider) buildRequest(req *agentcore.ProviderRequest, stream bool) (ch
 	}
 
 	cr := chatRequest{
-		Model:          req.Model,
-		Messages:       ToMessages(msgs),
-		Tools:          ToTools(req.Tools),
-		Stream:         stream,
-		ResponseFormat: ToResponseFormat(req.ResponseFormat),
+		Model:           req.Model,
+		Messages:        ToMessages(msgs),
+		Tools:           ToTools(req.Tools),
+		Stream:          stream,
+		ResponseFormat:  ToResponseFormat(req.ResponseFormat),
+		ReasoningEffort: reasoningEffort(req.Thinking),
 	}
 	if req.Temperature > 0 {
 		t := req.Temperature

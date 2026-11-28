@@ -287,11 +287,15 @@ type ToolDefinition struct {
 
 // ProviderResponse is the output of a non-streaming completion call.
 type ProviderResponse struct {
-	Content    string
-	Blocks     []ContentBlock
-	Structured json.RawMessage
-	ToolCalls  []ToolCall
-	Usage      TokenUsage
+	// RetryUnsafe marks provider-owned effects that must not be replayed.
+	RetryUnsafe     bool
+	streamAttemptID string
+	messageID       string
+	Content         string
+	Blocks          []ContentBlock
+	Structured      json.RawMessage
+	ToolCalls       []ToolCall
+	Usage           TokenUsage
 	// FinishReason reports why the model stopped generating. Common values:
 	// "stop" (natural end), "length" (max_tokens truncated the output),
 	// "tool_calls" (stopped to call tools), "content_filter".
@@ -325,11 +329,12 @@ func (u *TokenUsage) Merge(other TokenUsage) {
 
 // StreamDelta is one incremental chunk from a streaming completion.
 type StreamDelta struct {
-	Content   string
-	Blocks    []ContentBlock
-	ToolCalls []ToolCallDelta
-	Done      bool
-	Usage     *TokenUsage // populated on the final chunk by some providers
+	RetryUnsafe bool
+	Content     string
+	Blocks      []ContentBlock
+	ToolCalls   []ToolCallDelta
+	Done        bool
+	Usage       *TokenUsage // populated on the final chunk by some providers
 	// FinishReason is populated on the final chunk by providers that expose it.
 	// Common values: "stop", "length", "tool_calls", "content_filter".
 	FinishReason string

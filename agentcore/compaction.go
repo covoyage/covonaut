@@ -461,6 +461,12 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		}
 	}
 
+	if run, ok := ctx.Value(compactionRunKey{}).(compactionRun); ok {
+		record := run.record
+		record.Summary = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(summaryMsg.Content, compactionSummaryPrefix), compactionSummaryEndMarker))
+		summaryMsg.ID, summaryMsg.Compaction = record.ID, &record
+	}
+
 	var systemMsg *Message
 	if len(msgs) > 0 && msgs[0].Role == RoleSystem {
 		sysCopy := msgs[0]

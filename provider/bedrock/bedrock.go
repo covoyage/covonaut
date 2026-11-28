@@ -94,7 +94,7 @@ func (p *bedrockProvider) converse(ctx context.Context, req *agentcore.ProviderR
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("bedrock: HTTP %d: %s", resp.StatusCode, string(b))
+		return nil, agentcore.NewHTTPProviderFailure("bedrock", resp.StatusCode, b, resp.Header)
 	}
 	var cr converseResponse
 	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
@@ -140,7 +140,7 @@ func (p *bedrockProvider) converseStream(ctx context.Context, req *agentcore.Pro
 	if resp.StatusCode != 200 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("bedrock stream: HTTP %d: %s", resp.StatusCode, string(b))
+		return nil, agentcore.NewHTTPProviderFailure("bedrock stream", resp.StatusCode, b, resp.Header)
 	}
 	ch := make(chan agentcore.StreamDelta, 10)
 	go func() {

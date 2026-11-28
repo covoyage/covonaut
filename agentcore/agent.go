@@ -90,22 +90,26 @@ type Config struct {
 
 // Agent is the core runtime that orchestrates LLM calls and tool execution.
 type Agent struct {
-	config        Config
-	configMu      sync.RWMutex
-	initErr       error
-	state         *AgentState
-	registry      *Registry
-	executor      *Executor
-	eventBus      *EventBus
-	ownsEventBus  bool
-	steering      *messageQueue
-	followUp      *messageQueue
-	extensions    *ExtensionRegistry
-	contextEngine ContextEngine
-	engineReg     *EngineRegistry
-	interrupted   *InterruptReason
-	failoverMu    sync.Mutex
-	lastTarget    *ModelTarget
+	config                Config
+	configMu              sync.RWMutex
+	initErr               error
+	state                 *AgentState
+	registry              *Registry
+	executor              *Executor
+	eventBus              *EventBus
+	ownsEventBus          bool
+	steering              *messageQueue
+	followUp              *messageQueue
+	extensions            *ExtensionRegistry
+	contextEngine         ContextEngine
+	engineReg             *EngineRegistry
+	interrupted           *InterruptReason
+	failoverMu            sync.Mutex
+	lastTarget            *ModelTarget
+	compactionMu          sync.Mutex
+	compactionCommitter   func(context.Context) (func(context.Context, StateSnapshot) error, error)
+	outputRecoveryEnabled bool
+	outputRecoveryRetries int
 }
 
 func New(cfg Config) *Agent {
@@ -347,7 +351,7 @@ func (a *Agent) InvokeTool(ctx context.Context, name string, args json.RawMessag
 	if a.initErr != nil {
 		return "", a.initErr
 	}
-	tc := ToolCall{Name: name, Arguments: string(args)}
+	tc := ToolCall{ID: newRunID(), Name: name, Arguments: string(args)}
 	result := a.executor.Execute(ctx, tc, a.state)
 	if result.Err != nil {
 		var failure FailureResultCarrier
@@ -529,6 +533,20 @@ func (a *Agent) appendCheckpoint(ctx context.Context) error {
 // The Agent can be reused across multiple Run calls — conversation state is
 // preserved between calls and system prompt is only persisted once.
 func (a *Agent) Run(ctx context.Context, input string) (string, error) {
+	return a.RunWithMessage(ctx, Message{Role: RoleUser, Content: input})
+}
+
+// RunWithMessage admits one user message through the same lifecycle as Run.
+func (a *Agent) RunWithMessage(ctx context.Context, message Message) (string, error) {
+	if message.Role != RoleUser {
+		return "", fmt.Errorf("RunWithMessage requires a user message")
+	}
+	message = message.Clone()
+	projected := forModelAudience(message)
+	if len(message.Blocks) != len(projected.Blocks) && projected.Content == "" && len(projected.Blocks) == 0 {
+		return "", fmt.Errorf("rich prompt contains no model-visible content")
+	}
+	input := message.UserInputText()
 	if a.initErr != nil {
 		return "", a.initErr
 	}
@@ -553,7 +571,7 @@ func (a *Agent) Run(ctx context.Context, input string) (string, error) {
 			return "", WrapNodeError(err, "lifecycle:persist_system")
 		}
 	}
-	if err := a.persistMessage(ctx, Message{Role: RoleUser, Content: input}); err != nil {
+	if err := a.persistMessage(ctx, message); err != nil {
 		span.RecordError(err)
 		return "", WrapNodeError(err, "lifecycle:persist_user")
 	}
@@ -756,6 +774,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 
 			toolStep = a.registry.captureStep()
 			ctx = withToolStep(ctx, toolStep)
+			ctx = a.withProviderRetryBudget(ctx)
 			req, selectErr := a.PreviewModelRequest(ctx, a.state.Messages())
 			if selectErr != nil {
 				if errors.Is(selectErr, context.Canceled) && ctx.Err() != nil {
@@ -781,7 +800,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				}
 			}
 
-			resp, err := a.callProviderWithRetry(ctx, req)
+			resp, err := a.callProviderWithOutputRecovery(ctx, req)
 			if err != nil {
 				// Context overflow: attempt compaction then retry once
 				if IsContextOverflowError(err) && a.config.ContextWindow > 0 {
@@ -796,7 +815,9 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 							return "", previewErr
 						}
 						req.Messages = refreshed.Messages
-						resp, err = a.callProviderWithRetry(ctx, req)
+						resp, err = a.callProviderWithOutputRecovery(ctx, req)
+					} else {
+						err = errors.Join(err, fmt.Errorf("context compaction failed: %w", compErr))
 					}
 				}
 
@@ -855,6 +876,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				if mcc.Err != nil && err == nil {
 					if !resp.SuppressPersist {
 						if pErr := a.persistMessage(ctx, Message{
+							ID:        resp.messageID,
 							Role:      RoleAssistant,
 							Content:   resp.Content,
 							Blocks:    resp.Blocks,
@@ -879,26 +901,26 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				}
 			}
 
-			// Accumulate usage
-			if resp.Usage.TotalTokens > 0 {
-				a.state.AddUsage(resp.Usage)
-				if a.contextEngine != nil {
-					a.contextEngine.UpdateFromResponse(resp.Usage)
-				}
-			}
-
 			if !resp.SuppressPersist {
-				if err := a.persistMessage(ctx, Message{
-					Role:      RoleAssistant,
-					Content:   resp.Content,
-					Blocks:    resp.Blocks,
-					ToolCalls: resp.ToolCalls,
-				}); err != nil {
+				persisted, err := a.persistMessageValue(ctx, Message{
+					ID:           resp.messageID,
+					Role:         RoleAssistant,
+					Content:      resp.Content,
+					Blocks:       resp.Blocks,
+					ToolCalls:    resp.ToolCalls,
+					InvocationID: resp.streamAttemptID,
+				})
+				if err != nil {
 					ne := NewNodeError("lifecycle persist assistant failed", err, a.config.Name, fmt.Sprintf("turn:%d", turn))
 					a.state.SetStatus(StatusError)
 					a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: ne})
 					return "", ne
 				}
+				a.emit(ctx, &ModelOutputAcceptedEvent{
+					baseEvent:    newBase(EventModelOutputAccepted),
+					Message:      persisted,
+					FinishReason: resp.FinishReason,
+				})
 			}
 
 			if len(resp.ToolCalls) == 0 {
@@ -932,10 +954,11 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 			if resp.FinishReason == "length" && hasInvalidToolCallArgs(resp.ToolCalls) {
 				for _, tc := range resp.ToolCalls {
 					if perr := a.persistMessage(ctx, Message{
-						Role:       RoleTool,
-						Content:    "Error: this tool call was not executed because the model output was truncated by max_tokens, producing invalid JSON arguments. Regenerate the tool call with complete arguments; if the call is large, split it or reduce output length.",
-						ToolCallID: tc.ID,
-						Name:       tc.Name,
+						Role:        RoleTool,
+						Content:     "Error: this tool call was not executed because the model output was truncated by max_tokens, producing invalid JSON arguments. Regenerate the tool call with complete arguments; if the call is large, split it or reduce output length.",
+						ToolCallID:  tc.ID,
+						Name:        tc.Name,
+						ToolOutcome: &ToolOutcome{Status: ToolOutcomeFailed},
 					}); perr != nil {
 						ne := NewNodeError("truncation guard persist failed", perr, a.config.Name, fmt.Sprintf("turn:%d", turn))
 						a.state.SetStatus(StatusError)
@@ -1163,20 +1186,35 @@ func (a *Agent) repetitionPrompt(kind RepetitionKind, attempt int64) string {
 // persistMessage appends a message after lifecycle BeforeMessagePersist /
 // AfterMessagePersist hooks. ReplaceMessages (compaction) bypasses this.
 func (a *Agent) persistMessage(ctx context.Context, m Message) error {
+	_, err := a.persistMessageValue(ctx, m)
+	return err
+}
+
+func (a *Agent) persistMessageValue(ctx context.Context, m Message) (Message, error) {
 	if lc := a.lifecycle(); lc != nil {
 		arc := &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: a.state.Turn()}
 		cp := m
 		if err := lc.BeforeMessagePersist(ctx, arc, &cp); err != nil {
-			return err
+			return Message{}, err
+		}
+		if m.ID != "" && cp.ID != m.ID {
+			return Message{}, fmt.Errorf("message identity %q changed during persistence", m.ID)
 		}
 		m = cp
 	}
+	if err := ValidateToolDiffs(m); err != nil {
+		return Message{}, err
+	}
+	m = m.Clone()
 	a.state.AddMessage(m)
 	if lc := a.lifecycle(); lc != nil {
 		arc := &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: a.state.Turn()}
-		lc.AfterMessagePersist(ctx, arc, m)
+		lc.AfterMessagePersist(ctx, arc, m.Clone())
 	}
-	return nil
+	if m.Role == RoleTool {
+		a.emit(ctx, &ToolResultAcceptedEvent{baseEvent: newBase(EventToolResultAccepted), Message: m.Clone()})
+	}
+	return m.Clone(), nil
 }
 
 func (a *Agent) checkpointTurnStart(ctx context.Context, turn int64) error {
@@ -1212,7 +1250,7 @@ func (a *Agent) maybeCompact(ctx context.Context) error {
 	if !a.contextEngine.ShouldCompact(msgs, toolDefs, a.config.ContextWindow) {
 		return nil
 	}
-	return a.ForceCompact(ctx)
+	return a.forceCompact(ctx, "", "auto")
 }
 
 func (a *Agent) ForceCompact(ctx context.Context) error {
@@ -1220,20 +1258,44 @@ func (a *Agent) ForceCompact(ctx context.Context) error {
 }
 
 func (a *Agent) ForceCompactWithTopic(ctx context.Context, focusTopic string) error {
+	return a.forceCompact(ctx, focusTopic, "manual")
+}
+
+func (a *Agent) forceCompact(ctx context.Context, focusTopic, reason string) (err error) {
+	a.compactionMu.Lock()
+	defer a.compactionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if a.contextEngine == nil {
 		return nil
 	}
-	msgs := a.state.Messages()
-	toolDefs := a.registry.Definitions()
-	tokensBefore := EstimateMessagesTokens(msgs) + EstimateToolDefinitionsTokens(toolDefs)
-
+	run := compactionRun{
+		record: CompactionRecord{ID: newRunID(), Reason: reason},
+		before: EstimateMessagesTokens(a.state.Messages()) + EstimateToolDefinitionsTokens(a.registry.Definitions()),
+		start:  time.Now(),
+	}
+	ctx = context.WithValue(ctx, compactionRunKey{}, run)
 	a.emit(ctx, &CompactionStartEvent{
-		baseEvent:     newBase(EventCompactionStart),
-		TokensBefore:  tokensBefore,
-		ContextWindow: a.config.ContextWindow,
+		baseEvent: newBase(EventCompactionStart), CompactionID: run.record.ID, Reason: reason,
+		TokensBefore: run.before, ContextWindow: a.config.ContextWindow,
 	})
-
-	start := time.Now()
+	defer func() {
+		if err != nil {
+			a.emit(ctx, &CompactionFailedEvent{
+				baseEvent: newBase(EventCompactionFailed), CompactionID: run.record.ID, Reason: reason,
+				Error: err.Error(), Cancelled: errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded),
+				Duration: time.Since(run.start),
+			})
+		}
+	}()
+	a.configMu.RLock()
+	committer := a.compactionCommitter
+	a.configMu.RUnlock()
+	if committer != nil {
+		return a.compactPrepared(ctx, focusTopic, committer)
+	}
+	msgs := a.state.Messages()
 	newMsgs, messagesCut, err := a.contextEngine.Compress(ctx, msgs, focusTopic)
 	if err != nil {
 		return err
@@ -1242,15 +1304,7 @@ func (a *Agent) ForceCompactWithTopic(ctx context.Context, focusTopic string) er
 		a.state.ReplaceMessages(newMsgs)
 	}
 
-	tokensAfter := EstimateMessagesTokens(a.state.Messages()) + EstimateToolDefinitionsTokens(toolDefs)
-
-	a.emit(ctx, &CompactionEndEvent{
-		baseEvent:    newBase(EventCompactionEnd),
-		TokensBefore: tokensBefore,
-		TokensAfter:  tokensAfter,
-		MessagesCut:  messagesCut,
-		Duration:     time.Since(start),
-	})
+	a.finishCompaction(ctx, messagesCut)
 
 	return nil
 }
@@ -1258,6 +1312,7 @@ func (a *Agent) ForceCompactWithTopic(ctx context.Context, focusTopic string) er
 // --- provider call with retry ---
 
 func (a *Agent) callProviderWithRetry(ctx context.Context, req *ProviderRequest) (*ProviderResponse, error) {
+	ctx = a.withProviderRetryBudget(ctx)
 	primary := ModelTarget{Name: "primary", Model: req.Model, Provider: a.config.Provider}
 	cfg := a.config.Failover
 	if cfg != nil {
@@ -1301,6 +1356,10 @@ func (a *Agent) callProviderWithRetry(ctx context.Context, req *ProviderRequest)
 		if target.Model == "" {
 			target.Model = req.Model
 		}
+		budget := ctx.Value(providerRetryBudgetKey{}).(*providerRetryBudget)
+		if err := budget.admit(0, err); err != nil {
+			return resp, err
+		}
 		a.emit(ctx, &ModelFailoverEvent{
 			baseEvent: newBase(EventModelFailover),
 			Attempt:   attempt,
@@ -1341,9 +1400,21 @@ func (a *Agent) callTargetWithRetry(ctx context.Context, req *ProviderRequest, t
 	if maxRetries <= 0 {
 		maxRetries = 3
 	}
+	budget, _ := ctx.Value(providerRetryBudgetKey{}).(*providerRetryBudget)
+	if budget == nil {
+		ctx = a.withProviderRetryBudget(ctx)
+		budget = ctx.Value(providerRetryBudgetKey{}).(*providerRetryBudget)
+	}
 
 	for attempt := int64(1); attempt <= maxRetries; attempt++ {
 		delay := applyFullJitter(retryDelay(attempt, cfg))
+		var failure *ProviderFailure
+		if errors.As(NormalizeProviderFailure(err, 0), &failure) && failure.retryAfter > delay {
+			delay = failure.retryAfter
+		}
+		if budgetErr := budget.admit(delay, err); budgetErr != nil {
+			return resp, budgetErr
+		}
 		a.emit(ctx, &AutoRetryEvent{
 			baseEvent:  newBase(EventAutoRetry),
 			Attempt:    attempt,
@@ -1380,6 +1451,9 @@ func (a *Agent) callProvider(ctx context.Context, req *ProviderRequest, target M
 	if target.Model != "" {
 		targetReq.Model = target.Model
 	}
+	if step := toolStepFromContext(ctx, a.registry); step != nil {
+		step.setModelDefinitions(targetReq.Tools)
+	}
 	startAttrs := []SpanAttribute{
 		Attr("model", targetReq.Model),
 		Attr("target", target.Name),
@@ -1397,10 +1471,19 @@ func (a *Agent) callProvider(ctx context.Context, req *ProviderRequest, target M
 		resp, err = a.runStreamingWithProvider(ctx, target.Provider, &targetReq)
 	} else {
 		resp, err = target.Provider.Complete(ctx, &targetReq)
+		if resp != nil {
+			copy := *resp
+			resp = &copy
+			resp.messageID = newRunID()
+		}
 	}
 	if err != nil {
 		span.RecordError(err)
+		if resp != nil && resp.RetryUnsafe {
+			err = &ProviderFailure{cause: fmt.Errorf("provider response may contain effects and was not replayed: %w", err), reason: "retry_unsafe"}
+		}
 	}
+	a.recordObservedResponseUsage(ctx, targetReq.Model, resp)
 	if resp != nil {
 		attrs := modelResponseAttrs(&targetReq, &resp.Usage, resp.FinishReason, resp.Content, genAIPromptFromMessages(targetReq.Messages))
 		span.SetAttributes(attrs...)
@@ -1423,7 +1506,10 @@ func (a *Agent) runStreamingWithProvider(ctx context.Context, provider Provider,
 	toolCallMap := make(map[int64]*ToolCall)
 	var usage TokenUsage
 	var finishReason string
+	var retryUnsafe bool
 	attemptID := newRunID()
+	messageID := newRunID()
+	reasoningIndex := -1
 	emitted := false
 	reset := func(reason string) {
 		if !emitted {
@@ -1447,8 +1533,11 @@ func (a *Agent) runStreamingWithProvider(ctx context.Context, provider Provider,
 				goto buildResponse
 			}
 			if delta.Err != nil {
+				if delta.Usage != nil {
+					usage.Merge(*delta.Usage)
+				}
 				reset(delta.Err.Error())
-				return &ProviderResponse{Content: content.String(), Blocks: blocks}, delta.Err
+				return &ProviderResponse{Content: content.String(), Blocks: blocks, Usage: usage, RetryUnsafe: retryUnsafe || delta.RetryUnsafe}, delta.Err
 			}
 			if delta.Content != "" {
 				content.WriteString(delta.Content)
@@ -1458,22 +1547,28 @@ func (a *Agent) runStreamingWithProvider(ctx context.Context, provider Provider,
 					Delta:     delta.Content,
 					Kind:      BlockKindText,
 					AttemptID: attemptID,
+					MessageID: messageID,
 				})
 			}
 			for _, bl := range delta.Blocks {
+				before := len(blocks)
+				blocks = MergeContentBlocks(blocks, bl)
+				if len(blocks) > before && bl.Kind == BlockKindThinking {
+					reasoningIndex++
+				}
 				if bl.Kind == BlockKindThinking && bl.Text != "" && bl.Text != delta.Content {
 					emitted = true
 					a.emit(ctx, &MessageDeltaEvent{
-						baseEvent: newBase(EventMessageDelta),
-						Delta:     bl.Text,
-						Kind:      BlockKindThinking,
-						AttemptID: attemptID,
+						baseEvent:  newBase(EventMessageDelta),
+						Delta:      bl.Text,
+						Kind:       BlockKindThinking,
+						AttemptID:  attemptID,
+						MessageID:  messageID,
+						BlockIndex: reasoningIndex,
 					})
 				}
 			}
-			if len(delta.Blocks) > 0 {
-				blocks = MergeContentBlocks(blocks, delta.Blocks...)
-			} else if delta.Content != "" {
+			if len(delta.Blocks) == 0 && delta.Content != "" {
 				blocks = MergeContentBlocks(blocks, ContentBlock{
 					Kind: BlockKindText,
 					Text: delta.Content,
@@ -1501,6 +1596,7 @@ func (a *Agent) runStreamingWithProvider(ctx context.Context, provider Provider,
 			if delta.FinishReason != "" {
 				finishReason = delta.FinishReason
 			}
+			retryUnsafe = retryUnsafe || delta.RetryUnsafe
 		}
 	}
 
@@ -1517,11 +1613,14 @@ buildResponse:
 	}
 
 	return &ProviderResponse{
-		Content:      content.String(),
-		Blocks:       blocks,
-		ToolCalls:    toolCalls,
-		Usage:        usage,
-		FinishReason: finishReason,
+		Content:         content.String(),
+		Blocks:          blocks,
+		ToolCalls:       toolCalls,
+		Usage:           usage,
+		FinishReason:    finishReason,
+		RetryUnsafe:     retryUnsafe,
+		streamAttemptID: attemptID,
+		messageID:       messageID,
 	}, nil
 }
 
@@ -1550,10 +1649,11 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 		if err := lc.BeforeToolExecution(ctx, arc, tec); err != nil {
 			for _, tc := range calls {
 				if perr := a.persistMessage(ctx, Message{
-					Role:       RoleTool,
-					Content:    fmt.Sprintf("Error: tool execution blocked by lifecycle hook: %v", err),
-					ToolCallID: tc.ID,
-					Name:       tc.Name,
+					Role:        RoleTool,
+					Content:     fmt.Sprintf("Error: tool execution blocked by lifecycle hook: %v", err),
+					ToolCallID:  tc.ID,
+					Name:        tc.Name,
+					ToolOutcome: ToolOutcomeForError(err),
 				}); perr != nil {
 					return perr
 				}
@@ -1576,6 +1676,7 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 				ToolCallID: r.ToolCallID,
 				ToolName:   r.ToolName,
 				Result:     r.Result,
+				Blocks:     Message{Blocks: r.Blocks}.Clone().Blocks,
 				Err:        r.Err,
 				Duration:   r.Duration,
 			})
@@ -1630,11 +1731,13 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 			}
 		}
 		if err := a.persistMessage(ctx, Message{
-			Role:       RoleTool,
-			Content:    content,
-			Blocks:     r.Blocks,
-			ToolCallID: tc.ID,
-			Name:       tc.Name,
+			Role:        RoleTool,
+			Content:     content,
+			Blocks:      r.Blocks,
+			ToolDiffs:   r.ToolDiffs,
+			ToolCallID:  tc.ID,
+			Name:        tc.Name,
+			ToolOutcome: ToolOutcomeForError(r.Err),
 		}); err != nil {
 			return err
 		}

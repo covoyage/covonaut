@@ -356,7 +356,7 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return nil, fmt.Errorf("anthropic api error (status %d): %s", httpResp.StatusCode, body)
+		return nil, agentcore.NewHTTPProviderFailure("anthropic", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	var resp apiResponse
@@ -378,7 +378,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
 		httpResp.Body.Close()
-		return nil, fmt.Errorf("anthropic api error (status %d): %s", httpResp.StatusCode, body)
+		return nil, agentcore.NewHTTPProviderFailure("anthropic", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	ch := make(chan agentcore.StreamDelta, 64)

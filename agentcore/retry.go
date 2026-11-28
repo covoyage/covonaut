@@ -109,6 +109,7 @@ type RetryConfig struct {
 	MaxRetries  int64 // max retry attempts; default 3
 	BaseDelayMs int64 // initial delay in ms; default 1000
 	MaxDelayMs  int64 // max delay cap in ms; default 30000
+	MaxWaitMs   int64 // total backoff wait budget; default 60000
 }
 
 var retryablePatterns = []*regexp.Regexp{
@@ -146,16 +147,9 @@ func IsRetryableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if IsContextOverflowError(err) {
-		return false
-	}
-	msg := err.Error()
-	for _, pat := range retryablePatterns {
-		if pat.MatchString(msg) {
-			return true
-		}
-	}
-	return false
+	normalized := NormalizeProviderFailure(err, 0)
+	var failure *ProviderFailure
+	return errors.As(normalized, &failure) && failure.retryable
 }
 
 // IsContextOverflowError returns true if the error indicates the context
@@ -164,13 +158,8 @@ func IsContextOverflowError(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	for _, pat := range contextOverflowPatterns {
-		if pat.MatchString(msg) {
-			return true
-		}
-	}
-	return false
+	var failure *ProviderFailure
+	return errors.As(NormalizeProviderFailure(err, 0), &failure) && failure.reason == "context_overflow"
 }
 
 // retryDelay computes the base wait duration for a given attempt using

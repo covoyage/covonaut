@@ -80,6 +80,7 @@ type LifecycleHook interface {
 
 	// BeforeMessagePersist runs immediately before a message is appended to state.
 	// Mutate *msg to change what gets stored; return error to abort the agent run.
+	// An already assigned message ID must be preserved.
 	BeforeMessagePersist(ctx context.Context, arc *AgentRunContext, msg *Message) error
 
 	// AfterMessagePersist runs after the message was stored.

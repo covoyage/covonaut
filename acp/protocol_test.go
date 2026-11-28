@@ -99,11 +99,13 @@ func TestExtractPromptContent(t *testing.T) {
 		json.RawMessage(`{"type":"text","text":"please review"}`),
 		json.RawMessage(`{"type":"resource","resource":{"uri":"file:///a/main.go","text":"package main"}}`),
 		json.RawMessage(`{"type":"resource_link","uri":"file:///a/util.go","name":"util.go"}`),
-		json.RawMessage(`{"type":"image","data":"...","mimeType":"image/png"}`),
-		json.RawMessage(`{"type":"audio","data":"..."}`),
-		json.RawMessage(`{"type":"unknown_block"}`),
+		json.RawMessage(`{"type":"image","data":"aW1hZ2U=","mimeType":"image/png"}`),
 	}
-	out := extractPromptContent(blocks)
+	message, err := parsePrompt(blocks, func(string) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := promptText(message)
 
 	for _, want := range []string{
 		"please review",
@@ -111,17 +113,19 @@ func TestExtractPromptContent(t *testing.T) {
 		"file:///a/main.go", // with its uri
 		"util.go",           // resource_link name
 		"file:///a/util.go", // resource_link uri
-		"[image attached]",
-		"[audio attached]",
 	} {
 		mustContain(t, out, want)
 	}
 }
 
 func TestExtractPromptContentTextOnly(t *testing.T) {
-	out := extractPromptContent([]json.RawMessage{
+	message, err := parsePrompt([]json.RawMessage{
 		json.RawMessage(`{"type":"text","text":"hello"}`),
-	})
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := promptText(message)
 	if out != "hello" {
 		t.Errorf("got %q, want %q", out, "hello")
 	}

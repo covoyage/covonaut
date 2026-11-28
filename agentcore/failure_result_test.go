@@ -64,6 +64,11 @@ func TestExplicitFailureResultSurvivesInvokeExecutorAndConversation(t *testing.T
 	if !provider.payloadSeen || !failed {
 		t.Fatal("structured payload was lost or tool failure became success")
 	}
+	for _, message := range core.State().Messages() {
+		if message.Role == RoleTool && (message.ToolOutcome == nil || message.ToolOutcome.Status != ToolOutcomeFailed) {
+			t.Fatal("partial failure payload became a successful persisted outcome")
+		}
+	}
 }
 
 func TestCancellationDoesNotEraseExplicitCompletedEffects(t *testing.T) {
@@ -80,6 +85,9 @@ func TestCancellationDoesNotEraseExplicitCompletedEffects(t *testing.T) {
 	for _, message := range core.State().Messages() {
 		if message.Role == RoleTool {
 			found = json.Valid([]byte(message.Content))
+			if message.ToolOutcome == nil || message.ToolOutcome.Status != ToolOutcomeCancelled {
+				t.Fatal("partial effects lost the cancelled outcome")
+			}
 		}
 	}
 	if !found {

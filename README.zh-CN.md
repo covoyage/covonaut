@@ -233,6 +233,12 @@ cfg.Provider = agentcore.NewModelMetricsMiddleware(cfg.Metrics)(cfg.Provider)
 
 模型 metrics/span 的流式包装器在接收和转发时都响应取消，在 EOF、终止错误或取消时只收尾一次，并合并实际观察到的用量，包括部分用量；结束后释放自有 Provider context。消费者停止读取时必须取消调用 context，慢消费者只施加背压，不丢帧。忽略取消的 Provider 或自定义包装器仍须自行管理其协程；框架不估算缺失的最终用量。
 
+### 统一 Provider 错误与有界恢复
+
+`NewHTTPProviderFailure` 保留原生状态码、子类型与 Retry-After，`NormalizeProviderFailure` 提供统一重试判断。明确余额/额度耗尽不能重试或 failover，自定义 failover 策略也不能绕过。模型步骤内跨目标共享次数及累计等待预算，默认 3 次重试、60 秒；遵守 Retry-After，超预算则明确拒绝等待。
+
+宿主以 `SetOutputRecoveryRetries` 启用空输出恢复，应用选择 2 次额外尝试。它复用同一请求/注册步骤，不重放早先工具，不接收空 Assistant 历史，且每次真实调用只合并实际观察用量。显式控制/工具/结构化/多模态输出仍有效；`RetryUnsafe` 标记 Provider 自身不可重放的副作用。`ModelToolDefinitionForContext` 返回模型步骤发送的定义快照，完整注册表中的条目本身不证明 schema 已发送。
+
 ### 逐步工具注册
 
 模型步骤在选择与准备之前捕获完整本地注册身份，并脱离复制 schema、Hook 和并发属性。替换、移除或重新注册同名工具会使待执行调用返回 `ErrStaleToolRegistration`，相同 schema 或相同 Tool 指针也不会复用旧身份。调度、Hook、中间件、校验和最终分发统一绑定；中间件不能将已审批名称重定向到另一工具。已获得分发准入的调用仍在原实现和 after-hook 上完成。嵌套 `InvokeTool` 继承当前步骤，独立执行器/宿主入口捕获新作用域。中途新增注册须等下一步，结束步骤残留的 context 返回 `ErrToolStepClosed`，不会悄悄采用新注册。
@@ -244,6 +250,12 @@ cfg.Provider = agentcore.NewModelMetricsMiddleware(cfg.Metrics)(cfg.Provider)
 宿主可实现 `tools.ReadOperationsSnapshotter` 固定读取后端，并通过 `tools.TextReadObserver` 在线选择/截断前观察成功文本读取的原始字节；目录、媒体与二进制分发不调用该观察器。SDK 不把观察自动视为写权限或 CAS，版本校验和后端策略由宿主负责。
 
 工具错误可显式实现 `agentcore.FailureResultCarrier` 提供结构化失败载荷。执行器、直接 `InvokeTool` 和模型工具消息会将载荷与真实错误一起保留，包括部分修改后的取消；未标记的普通工具错误仍丢弃附带返回值。
+
+### 准备式压缩发布
+
+`Agent.SetCompactionCommitter` 使普通 `ForceCompact`（含自动及溢出路径）采用准备/发布协议：工厂在生成摘要前固定宿主/会话身份，返回持久化快照提交器；引擎实现 `PrepareCompaction`，返回独立消息和引擎状态发布回调，内置 compressor/truncate 均支持。Compressor 在私有引擎副本上严格验证摘要，因此失败不推进计数，也不安装错误占位历史。
+
+Agent 复验历史 revision，并持有历史锁调用提交器；该回调不能重入 Agent State。存储失败保留内存和引擎状态，成功持久化先于内存发布，后续取消不撤销提交。revision 能识别 ABA 更新，插入/恢复会复制消息输入；未配置提交器时 SDK 保留既有独立压缩契约，需要持久化保证的宿主须显式接入。
 
 ### 模型切换准备
 
@@ -780,13 +792,17 @@ cfg := agentcore.Config{
 - Webhook 推送通知。
 - WebSocket 传输。
 
-## ACP（Agent Communication Protocol）
+## ACP（Agent Client Protocol）
 
-ACP 使用 JSON-RPC 通信，按会话管理 Agent 的创建和执行：
+ACP 通过标准输入输出传递逐行 JSON-RPC 消息，让编辑器按会话管理 Agent：
 
 - 用 `AgentFactory` 创建实例，用 `AgentInstance` 执行任务。
 - 管理会话中 Agent 实例的生命周期。
 - 通过认证 Provider 接入自己的认证方式。
+- 可选持久 load/resume/fork/close/delete、额外目录授权与思考强度选择。
+- 类型化图像/嵌入资源输入与回放，实时文本/思考 delta。
+
+能力、权限与持久化契约见 [ACP 编辑器会话](docs/zh/integrations/acp.md)。
 
 ## AGUI（Agent GUI Events）
 

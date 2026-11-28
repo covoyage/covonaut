@@ -14,7 +14,9 @@ const (
 	// BlockKindThinking is model reasoning / chain-of-thought (often hidden from tools).
 	BlockKindThinking BlockKind = "thinking"
 	// BlockKindImage is an image input such as an HTTPS URL or data URL.
-	BlockKindImage BlockKind = "image"
+	BlockKindImage        BlockKind = "image"
+	BlockKindResource     BlockKind = "resource"
+	BlockKindResourceLink BlockKind = "resource_link"
 	// BlockKindToolCall is a structured tool call emitted by the assistant.
 	BlockKindToolCall BlockKind = "tool_call"
 )
@@ -33,6 +35,57 @@ type ContentBlock struct {
 	ToolCallID string    `json:"tool_call_id,omitempty"`
 	Name       string    `json:"name,omitempty"`
 	Arguments  string    `json:"arguments,omitempty"`
+	URI        string    `json:"uri,omitempty"`
+	Blob       string    `json:"blob,omitempty"`
+	Audience   []Role    `json:"audience,omitempty"`
+}
+
+func (b ContentBlock) AudienceOnly(role Role) bool {
+	return len(b.Audience) == 1 && b.Audience[0] == role
+}
+
+func forModelAudience(message Message) Message {
+	var blocks []ContentBlock
+	for _, block := range message.Blocks {
+		if !block.AudienceOnly(RoleUser) {
+			blocks = append(blocks, block)
+		}
+	}
+	if len(blocks) == len(message.Blocks) {
+		return message
+	}
+	if mirrorsTextBlocks(message) {
+		message.Content = ""
+	}
+	message.Blocks = blocks
+	return message
+}
+
+// UserInputText excludes display-only and synthetic text from the task identity.
+func (m Message) UserInputText() string {
+	parts := make([]string, 0, len(m.Blocks)+1)
+	if m.Content != "" && !mirrorsTextBlocks(m) {
+		parts = append(parts, m.Content)
+	}
+	for _, block := range m.Blocks {
+		if block.Kind == BlockKindText && !block.AudienceOnly(RoleUser) && !block.AudienceOnly(RoleAssistant) {
+			parts = append(parts, block.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func mirrorsTextBlocks(message Message) bool {
+	if message.Content == textBlockContent(message.Blocks) {
+		return true
+	}
+	var parts []string
+	for _, block := range message.Blocks {
+		if block.Kind == BlockKindText {
+			parts = append(parts, block.Text)
+		}
+	}
+	return len(parts) > 0 && message.Content == strings.Join(parts, "\n")
 }
 
 // MessageTextBody returns legacy Content plus all text/thinking blocks in order.
@@ -102,6 +155,7 @@ func MessageTextBody(m Message) string {
 // thinking content blocks). Non-text rich blocks (for example images) are also
 // preserved on out.Blocks.
 func MessageCollapseForLLM(m Message, includeThinking bool) Message {
+	m = forModelAudience(m)
 	out := m
 	var b strings.Builder
 	var kept []ContentBlock
@@ -135,6 +189,24 @@ func MessageCollapseForLLM(m Message, includeThinking bool) Message {
 				continue
 			}
 			kept = append(kept, bl)
+		case BlockKindResource:
+			if bl.Blob != "" && strings.HasPrefix(bl.MediaType, "image/") {
+				kept = append(kept, ContentBlock{Kind: BlockKindImage, URL: "data:" + bl.MediaType + ";base64," + bl.Blob, MediaType: bl.MediaType})
+			} else if bl.Text != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString("[" + bl.URI + "]\n" + bl.Text)
+			}
+		case BlockKindResourceLink:
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			if bl.Name != "" {
+				b.WriteString("[" + bl.Name + "](" + bl.URI + ")")
+			} else {
+				b.WriteString(bl.URI)
+			}
 		case BlockKindToolCall:
 			// Tool call structure is already preserved on Message.ToolCalls.
 			continue
@@ -165,6 +237,7 @@ func textBlockContent(blocks []ContentBlock) string {
 // MessageStringForSummary formats a message for compaction / logging (includes
 // thinking, tool calls, and tool-call payloads in plain text).
 func MessageStringForSummary(m Message) string {
+	m = forModelAudience(m)
 	var b strings.Builder
 	body := MessageTextBody(m)
 	if body != "" {

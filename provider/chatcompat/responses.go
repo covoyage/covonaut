@@ -45,7 +45,18 @@ type responsesTextFormat struct {
 }
 
 type responsesReasoning struct {
-	Effort string `json:"effort,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+func reasoningEffort(config *agentcore.ThinkingConfig) string {
+	if config == nil {
+		return ""
+	}
+	if config.Effort == agentcore.ThinkingEffortMax {
+		return "xhigh"
+	}
+	return string(config.Effort)
 }
 
 type responsesTool struct {
@@ -261,7 +272,7 @@ func (p *Provider) completeResponses(ctx context.Context, req *agentcore.Provide
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return nil, fmt.Errorf("responses api error (status %d): %s", httpResp.StatusCode, formatError(body))
+		return nil, agentcore.NewHTTPProviderFailure("responses", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	var resp responsesResponse
@@ -270,7 +281,11 @@ func (p *Provider) completeResponses(ctx context.Context, req *agentcore.Provide
 	}
 
 	if resp.Error != nil {
-		return nil, fmt.Errorf("responses api error: %s: %s", resp.Error.Code, resp.Error.Message)
+		body, err := json.Marshal(map[string]any{"error": resp.Error})
+		if err != nil {
+			return nil, fmt.Errorf("encode responses api error: %w", err)
+		}
+		return nil, agentcore.NewHTTPProviderFailure("responses", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	return p.convertResponsesOutput(&resp, req)
@@ -292,7 +307,7 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
 		httpResp.Body.Close()
-		return nil, fmt.Errorf("responses api error (status %d): %s", httpResp.StatusCode, formatError(body))
+		return nil, agentcore.NewHTTPProviderFailure("responses", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	ch := make(chan agentcore.StreamDelta, 64)
@@ -447,6 +462,15 @@ func (p *Provider) buildResponsesRequest(req *agentcore.ProviderRequest, msgs []
 
 	store := false
 	rr.Store = &store
+	if req.Thinking != nil {
+		reasoning := &responsesReasoning{Effort: reasoningEffort(req.Thinking)}
+		if req.Thinking.VisibleThoughtsEnabled() {
+			reasoning.Summary = "auto"
+		}
+		if reasoning.Effort != "" || reasoning.Summary != "" {
+			rr.Reasoning = reasoning
+		}
+	}
 
 	return rr
 }

@@ -80,7 +80,8 @@ type ToolResult struct {
 	// Blocks carries multimodal content (e.g. images) attached to the tool
 	// result. Providers that support multipart tool_result render these
 	// alongside the textual Result; others fall back to text only.
-	Blocks []ContentBlock
+	Blocks    []ContentBlock
+	ToolDiffs []FileDiff
 	// Silent suppresses display output.
 	Silent   bool
 	Err      error
@@ -219,6 +220,20 @@ func (e *Executor) coreExecute(ctx context.Context, tc ToolCall) (string, error)
 		return "", err
 	}
 	result, err := tool.Func(ctx, json.RawMessage(tc.Arguments))
+	presentation, _ := ctx.Value(toolPresentationKey{}).(*toolPresentation)
+	if presentation != nil {
+		if diffErr := collectToolDiffs(presentation, result); diffErr != nil {
+			return "", errors.Join(err, diffErr)
+		}
+	}
+	if wrapper, ok := result.(ToolResultUnwrapper); ok {
+		result = wrapper.ToolResultValue()
+		if presentation != nil {
+			if diffErr := collectToolDiffs(presentation, result); diffErr != nil {
+				return "", errors.Join(err, diffErr)
+			}
+		}
+	}
 	if err != nil {
 		var failure FailureResultCarrier
 		if errors.As(err, &failure) {
@@ -291,6 +306,12 @@ func (e *Executor) Execute(ctx context.Context, tc ToolCall, state *AgentState) 
 		return ToolResult{ToolCallID: tc.ID, ToolName: tc.Name, Err: bindingErr, Duration: time.Since(start)}
 	}
 	ctx = context.WithValue(ctx, toolInvocationContextKey{}, toolInvocationIdentity{registry: e.registry, name: tc.Name})
+	ctx = context.WithValue(ctx, toolCallIDContextKey{}, tc.ID)
+	approval := &mutationApproval{}
+	ctx = context.WithValue(ctx, mutationApprovalKey{}, approval)
+	defer approval.close()
+	presentation := &toolPresentation{}
+	ctx = context.WithValue(ctx, toolPresentationKey{}, presentation)
 
 	hc := &HookContext{
 		ToolName:  tc.Name,
@@ -315,6 +336,12 @@ func (e *Executor) Execute(ctx context.Context, tc ToolCall, state *AgentState) 
 
 	// middleware chain → core
 	result, err := e.chain(ctx, tc)
+	approval.mu.Lock()
+	unrequested := approval.request != nil && !approval.consumed
+	approval.mu.Unlock()
+	if err == nil && unrequested {
+		err = fmt.Errorf("tool %s did not request its planned mutation approval; effects may be unknown", tc.Name)
+	}
 
 	tr := ToolResult{
 		ToolCallID: tc.ID,
@@ -322,6 +349,7 @@ func (e *Executor) Execute(ctx context.Context, tc ToolCall, state *AgentState) 
 		Result:     result,
 		Err:        err,
 		Duration:   time.Since(start),
+		ToolDiffs:  cloneFileDiffs(presentation.diffs),
 	}
 
 	// Extract dual output if present

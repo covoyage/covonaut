@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -68,6 +70,7 @@ func NewEditTool(cwd string, cfg *EditToolConfig) *agentcore.Tool {
 
 	return &agentcore.Tool{
 		Name: "edit",
+		Tags: []string{"sdk-planned-mutation"},
 		Description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. " +
 			"If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. " +
 			"Do not include large unchanged regions just to connect distant changes.",
@@ -121,15 +124,30 @@ func NewEditTool(cwd string, cfg *EditToolConfig) *agentcore.Tool {
 			}
 
 			finalContent := bom + restoreLineEndings(newContent, originalEnding)
+			var snapshots json.RawMessage
+			old := string(data)
+			if !utf8.Valid(data) || !utf8.ValidString(finalContent) || strings.ContainsRune(old, 0) || strings.ContainsRune(finalContent, 0) {
+				slog.Warn("omit text diff for binary content", "path", resolved)
+			} else {
+				snapshots, err = json.Marshal([]agentcore.FileDiff{{Path: resolved, OldText: &old, NewText: finalContent}})
+				if err != nil {
+					return nil, fmt.Errorf("encode planned edit: %w", err)
+				}
+			}
+			if err := agentcore.ApproveToolMutation(ctx, snapshots); err != nil {
+				return nil, err
+			}
 			if err := cfg.Operations.WriteFile(resolved, []byte(finalContent)); err != nil {
 				return resultErrf("failed to write file: %w", err)
 			}
 
 			diff, firstLine := generateDiff(baseContent, newContent)
-			return result(
-				fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(input.Edits), input.Path),
-				EditToolDetails{Diff: diff, FirstChangedLine: firstLine, FuzzyMatch: usedFuzzy},
-			)
+			output := ToolResult{Content: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(input.Edits), input.Path),
+				Details: EditToolDetails{Diff: diff, FirstChangedLine: firstLine, FuzzyMatch: usedFuzzy}}
+			if string(data) != finalContent {
+				output.fileDiffs = snapshots
+			}
+			return output, nil
 		},
 	}
 }

@@ -15,6 +15,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -205,9 +206,12 @@ func BuildTools(cfg ExtensionConfig) []*agentcore.Tool {
 // ToolResult is the standard result type for all built-in tools.
 // It serializes cleanly to JSON for the LLM.
 type ToolResult struct {
-	Content string `json:"content"`
-	Details any    `json:"details,omitempty"`
+	Content   string `json:"content"`
+	Details   any    `json:"details,omitempty"`
+	fileDiffs json.RawMessage
 }
+
+func (result ToolResult) ToolDiffsJSON() json.RawMessage { return result.fileDiffs }
 
 func result(content string, details any) (any, error) {
 	return ToolResult{Content: content, Details: details}, nil

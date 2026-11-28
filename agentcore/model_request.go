@@ -11,6 +11,7 @@ func (a *Agent) PreviewModelRequest(ctx context.Context, messages []Message) (*P
 	config := a.Config()
 	msgs := make([]Message, len(messages))
 	for i, message := range messages {
+		message.ToolDiffs = nil
 		msgs[i] = message.Clone()
 	}
 	if transform := a.transformContext(); transform != nil {

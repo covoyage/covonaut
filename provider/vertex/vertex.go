@@ -152,7 +152,7 @@ func (p *anthropicVertex) call(ctx context.Context, req *agentcore.ProviderReque
 
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("vertex: HTTP %d: %s", resp.StatusCode, string(b))
+		return nil, agentcore.NewHTTPProviderFailure("vertex", resp.StatusCode, b, resp.Header)
 	}
 
 	var vr vertexAnthropicResponse
@@ -290,7 +290,7 @@ func (p *anthropicVertex) callStream(ctx context.Context, req *agentcore.Provide
 	if resp.StatusCode != 200 {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("vertex stream: HTTP %d: %s", resp.StatusCode, string(b))
+		return nil, agentcore.NewHTTPProviderFailure("vertex stream", resp.StatusCode, b, resp.Header)
 	}
 
 	ch := make(chan agentcore.StreamDelta, 64)
