@@ -1,6 +1,9 @@
 package agentcore
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateJSONObjectSchema(t *testing.T) {
 	schema := map[string]any{
@@ -91,6 +94,13 @@ func TestValidateToolArgumentsRequiredStringSlice(t *testing.T) {
 	// Missing required
 	if err := ValidateToolArguments(tool, `{}`); err == nil {
 		t.Fatal("expected error for missing required field")
+	}
+
+	// Missing required with wrong keys shows sorted received keys
+	if err := ValidateToolArguments(tool, `{"z_extra":1,"full_name":"John"}`); err == nil {
+		t.Fatal("expected error for missing required field")
+	} else if !strings.Contains(err.Error(), "missing required field: name") || !strings.Contains(err.Error(), "received keys: full_name, z_extra") {
+		t.Fatalf("expected missing required error to include received keys, got: %v", err)
 	}
 
 	// Valid

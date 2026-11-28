@@ -372,7 +372,7 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 			CacheReadTokens:  chatResp.Usage.PromptTokensDetails.CachedTokens,
 			CacheWriteTokens: chatResp.Usage.PromptTokensDetails.CacheWriteTokens,
 		},
-		FinishReason: choice.FinishReason,
+		FinishReason: normalizeChatFinishReason(choice.FinishReason),
 	}
 	if rc := choice.Message.ReasoningContent; rc != "" {
 		resp.Blocks = agentcore.MergeContentBlocks([]agentcore.ContentBlock{{
@@ -467,7 +467,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 			}
 			sd := agentcore.StreamDelta{Content: contentDelta}
 			if fr := chunk.Choices[0].FinishReason; fr != nil && *fr != "" {
-				sd.FinishReason = *fr
+				sd.FinishReason = normalizeChatFinishReason(*fr)
 			}
 			if contentDelta != "" {
 				sd.Blocks = TextBlocks(contentDelta)
@@ -503,6 +503,22 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 	}()
 
 	return ch, nil
+}
+
+// normalizeChatFinishReason maps vendor-specific OpenAI-compatible finish
+// reasons to standard normalized values so downstream truncation recovery and
+// protocol stop reasons work uniformly.
+func normalizeChatFinishReason(raw string) string {
+	switch raw {
+	case "end":
+		return "stop"
+	case "model_context_window_exceeded":
+		return "length"
+	case "sensitive":
+		return "content_filter"
+	default:
+		return raw
+	}
 }
 
 // --- internal helpers ---

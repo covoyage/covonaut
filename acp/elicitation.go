@@ -102,11 +102,14 @@ func (s *Server) requestForm(ctx context.Context, sessionID, toolCallID, message
 	if err := decodeForm(rawSchema, &schema); err != nil {
 		return nil, fmt.Errorf("invalid form schema: %w", err)
 	}
-	if strings.TrimSpace(message) == "" || credentialField.MatchString(message) {
+	if strings.TrimSpace(message) == "" {
 		return nil, fmt.Errorf("form elicitation requires a non-sensitive question")
 	}
 	if err := schema.validate(); err != nil {
 		return nil, err
+	}
+	if credentialField.MatchString(message) && schema.canCollectFreeInput() {
+		return nil, fmt.Errorf("form elicitation requires a non-sensitive question")
 	}
 	if !s.supportsFormElicitation() {
 		return nil, formUnavailable{}
@@ -141,6 +144,28 @@ func (s *Server) requestForm(ctx context.Context, sessionID, toolCallID, message
 	return json.Marshal(result)
 }
 
+func (property formProperty) isClosedChoice() bool {
+	if property.Type == "boolean" {
+		return true
+	}
+	if property.Type == "string" && (len(property.Enum) > 0 || len(property.OneOf) > 0) {
+		return true
+	}
+	if property.Type == "array" && property.Items != nil && (len(property.Items.Enum) > 0 || len(property.Items.AnyOf) > 0) {
+		return true
+	}
+	return false
+}
+
+func (schema formSchema) canCollectFreeInput() bool {
+	for _, property := range schema.Properties {
+		if !property.isClosedChoice() {
+			return true
+		}
+	}
+	return false
+}
+
 func (schema formSchema) validate() error {
 	if schema.Type != "object" || schema.Properties == nil {
 		return fmt.Errorf("form schema must be a flat object")
@@ -151,18 +176,11 @@ func (schema formSchema) validate() error {
 		}
 	}
 	for name, property := range schema.Properties {
-		if credentialField.MatchString(name + " " + property.Title + " " + property.Description) {
+		// Closed choices and booleans can only return pre-declared constants,
+		// never user-typed secrets, so only free-input fields fail the
+		// credential-wording guard.
+		if !property.isClosedChoice() && credentialField.MatchString(name+" "+property.Title+" "+property.Description) {
 			return fmt.Errorf("form cannot request credential-like information")
-		}
-		for _, option := range append(append([]enumOption{}, property.OneOf...), property.itemOptions()...) {
-			if credentialField.MatchString(option.Const + " " + option.Title + " " + option.Description) {
-				return fmt.Errorf("form cannot request credential-like choices")
-			}
-		}
-		for _, value := range append(append([]string{}, property.Enum...), property.EnumNames...) {
-			if credentialField.MatchString(value) {
-				return fmt.Errorf("form cannot request credential-like choices")
-			}
 		}
 		if !slices.Contains([]string{"string", "boolean", "number", "integer", "array"}, property.Type) {
 			return fmt.Errorf("unsupported form property type %q", property.Type)

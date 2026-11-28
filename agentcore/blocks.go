@@ -32,6 +32,7 @@ type ContentBlock struct {
 	MediaType  string    `json:"media_type,omitempty"`
 	Detail     string    `json:"detail,omitempty"`
 	Signature  string    `json:"signature,omitempty"`
+	ItemID     string    `json:"item_id,omitempty"`
 	ToolCallID string    `json:"tool_call_id,omitempty"`
 	Name       string    `json:"name,omitempty"`
 	Arguments  string    `json:"arguments,omitempty"`
@@ -186,15 +187,21 @@ func MessageCollapseForLLM(m Message, includeThinking bool) Message {
 			}
 			b.WriteString(bl.Text)
 		case BlockKindThinking:
-			if bl.Text == "" {
+			if bl.Text == "" && bl.Signature == "" {
 				continue
 			}
 			if includeThinking {
 				kept = append(kept, bl)
-				if b.Len() > 0 {
-					b.WriteByte('\n')
+				if bl.Text != "" {
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(bl.Text)
 				}
-				b.WriteString(bl.Text)
+			} else if bl.Signature != "" {
+				// Preserve opaque encrypted reasoning payloads on Blocks for
+				// stateless API replay without exposing thinking text in Content.
+				kept = append(kept, bl)
 			}
 		case BlockKindImage:
 			if bl.URL == "" {
@@ -302,10 +309,14 @@ func MergeContentBlocks(dst []ContentBlock, src ...ContentBlock) []ContentBlock 
 			last := &dst[len(dst)-1]
 			if last.Kind == bl.Kind && last.URL == "" && bl.URL == "" &&
 				last.MediaType == bl.MediaType && last.Detail == bl.Detail &&
-				(bl.Kind == BlockKindText || bl.Kind == BlockKindThinking) {
+				(bl.Kind == BlockKindText || (bl.Kind == BlockKindThinking && last.Signature == "" &&
+					(last.ItemID == "" || bl.ItemID == "" || last.ItemID == bl.ItemID))) {
 				last.Text += bl.Text
 				if bl.Signature != "" {
 					last.Signature = bl.Signature
+				}
+				if bl.ItemID != "" {
+					last.ItemID = bl.ItemID
 				}
 				continue
 			}

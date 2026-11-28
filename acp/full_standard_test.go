@@ -3,12 +3,14 @@ package acp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -502,6 +504,111 @@ func TestFullStandardSetupRejectsInvalidDirectories(t *testing.T) {
 
 	if err := server.validateSessionDirectories(cwd, []string{cwd}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestParsePromptInfersOptionalResourceBlobMIME(t *testing.T) {
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	pdfBytes := []byte("%PDF-1.7\n%binary\n")
+	supports := func(string) bool { return true }
+
+	msg, err := parsePrompt([]json.RawMessage{
+		json.RawMessage(`{"type":"resource","resource":{"uri":"file:///workspace/data.json","blob":"eyJhIjoxfQ=="}}`),
+		json.RawMessage(`{"type":"resource","resource":{"uri":"file:///workspace/screenshot","blob":"` + base64.StdEncoding.EncodeToString(pngBytes) + `"}}`),
+		json.RawMessage(`{"type":"resource","resource":{"uri":"file:///workspace/Makefile","blob":"YWxsOgoJZWNobyBoaQo="}}`),
+	}, supports)
+	if err != nil {
+		t.Fatalf("expected optional mimeType inference to succeed: %v", err)
+	}
+	if len(msg.Blocks) != 3 {
+		t.Fatalf("got %d blocks, want 3", len(msg.Blocks))
+	}
+	if msg.Blocks[0].MediaType != "application/json" || msg.Blocks[0].Text != `{"a":1}` {
+		t.Fatalf("json blob inference = %+v", msg.Blocks[0])
+	}
+	if msg.Blocks[1].MediaType != "image/png" || msg.Blocks[1].Blob == "" {
+		t.Fatalf("png blob sniffing = %+v", msg.Blocks[1])
+	}
+	if msg.Blocks[2].MediaType != "text/plain" || !strings.Contains(msg.Blocks[2].Text, "echo hi") {
+		t.Fatalf("text blob sniffing = %+v", msg.Blocks[2])
+	}
+
+	if _, err := parsePrompt([]json.RawMessage{
+		json.RawMessage(`{"type":"resource","resource":{"uri":"file:///workspace/doc","blob":"` + base64.StdEncoding.EncodeToString(pdfBytes) + `"}}`),
+	}, supports); err == nil {
+		t.Fatal("unsupported binary blob without mimeType must still be rejected")
+	}
+}
+
+func TestCloseDiscardsUnpromptedNewSessionOnly(t *testing.T) {
+	manager, factory, cwd := fullStandardManager(t)
+	output := &lockedBuffer{}
+	server := NewServer(ServerConfig{SessionManager: manager, Writer: output})
+
+	call := func(id int, method string, params any) JSONRPCResponse {
+		raw, _ := json.Marshal(params)
+		prevLen := len(output.Bytes())
+		server.handleRequest(context.Background(), &JSONRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: raw})
+		chunk := output.Bytes()[prevLen:]
+		lines := bytes.Split(bytes.TrimSpace(chunk), []byte("\n"))
+		var resp JSONRPCResponse
+		for _, line := range lines {
+			var candidate JSONRPCResponse
+			if err := json.Unmarshal(line, &candidate); err == nil && candidate.ID != nil {
+				resp = candidate
+				break
+			}
+		}
+		if resp.Error != nil {
+			t.Fatalf("%s failed: %+v", method, resp.Error)
+		}
+		return resp
+	}
+
+	newSession := func(id int) string {
+		resp := call(id, "session/new", NewSessionParams{CWD: cwd})
+		var res NewSessionResult
+		if err := json.Unmarshal(resp.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res.SessionID
+	}
+
+	unusedID := newSession(1)
+	promptedID := newSession(2)
+	elsewhereID := newSession(3)
+
+	// Mark promptedID as prompted via handlePrompt (and give it a message).
+	server.clearUnprompted(promptedID)
+	manager.GetSession(promptedID).Agent.Core().State().AddMessage(agentcore.Message{Role: agentcore.RoleUser, Content: "hello"})
+
+	// Simulate another client adding a message to elsewhereID without handlePrompt on this Server.
+	manager.GetSession(elsewhereID).Agent.Core().State().AddMessage(agentcore.Message{Role: agentcore.RoleUser, Content: "elsewhere"})
+
+	// Pre-existing saved session loaded via session/load must also be preserved on close.
+	saved, err := manager.CreateSession(cwd, "saved-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.CloseSession(context.Background(), saved.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	call(4, "session/load", LoadSessionParams{SessionID: "saved-session", CWD: cwd})
+
+	for i, sid := range []string{unusedID, promptedID, elsewhereID, "saved-session"} {
+		call(10+i, "session/close", CloseSessionParams{SessionID: sid})
+	}
+
+	if _, ok := factory.store.metas[unusedID]; ok {
+		t.Fatalf("unprompted empty session %s should have been discarded on close", unusedID)
+	}
+	if _, ok := factory.store.history[unusedID]; ok {
+		t.Fatalf("unprompted empty session %s history should have been discarded on close", unusedID)
+	}
+	for _, kept := range []string{promptedID, elsewhereID, "saved-session"} {
+		if _, ok := factory.store.metas[kept]; !ok {
+			t.Fatalf("session %s should have been kept on close", kept)
+		}
 	}
 }
 

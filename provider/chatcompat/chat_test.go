@@ -338,6 +338,63 @@ func TestProviderComplete_EndpointPathOverride(t *testing.T) {
 	}
 }
 
+func TestProviderFinishReasonNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"model_context_window_exceeded", "length"},
+		{"sensitive", "content_filter"},
+		{"end", "stop"},
+		{"tool_calls", "tool_calls"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Stream bool `json:"stream"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.Stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(`data: {"id":"1","choices":[{"delta":{"content":"hi"},"finish_reason":"` + tc.raw + `"}]}` + "\n\n" + "data: [DONE]\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"` + tc.raw + `"}]}`))
+			}))
+			defer srv.Close()
+
+			provider := New(Config{APIKey: "test-key", BaseURL: srv.URL, Client: srv.Client()})
+			resp, err := provider.Complete(context.Background(), &agentcore.ProviderRequest{
+				Model:    "test-model",
+				Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "hi"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.FinishReason != tc.want {
+				t.Fatalf("Complete FinishReason = %q, want %q", resp.FinishReason, tc.want)
+			}
+			stream, err := provider.Stream(context.Background(), &agentcore.ProviderRequest{
+				Model:    "test-model",
+				Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "hi"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotStreamReason string
+			for delta := range stream {
+				if delta.FinishReason != "" {
+					gotStreamReason = delta.FinishReason
+				}
+			}
+			if gotStreamReason != tc.want {
+				t.Fatalf("Stream FinishReason = %q, want %q", gotStreamReason, tc.want)
+			}
+		})
+	}
+}
+
 func TestProviderComplete_ExtraHeaders(t *testing.T) {
 	var gotCustom string
 	var gotAuth string

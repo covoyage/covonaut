@@ -3,6 +3,7 @@ package agentcore
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -200,6 +201,14 @@ func checkRequired(schema map[string]any, value map[string]any, path string) err
 
 	for _, name := range names {
 		if _, exists := value[name]; !exists {
+			if len(value) > 0 {
+				keys := make([]string, 0, len(value))
+				for k := range value {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				return fmt.Errorf("missing required field: %s%s (received keys: %s)", path, name, strings.Join(keys, ", "))
+			}
 			return fmt.Errorf("missing required field: %s%s", path, name)
 		}
 	}

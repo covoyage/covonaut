@@ -127,6 +127,9 @@ var retryablePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)connection`),
 	regexp.MustCompile(`(?i)ECONNRESET`),
 	regexp.MustCompile(`(?i)ECONNREFUSED`),
+	regexp.MustCompile(`(?i)unexpected.?eof`),
+	regexp.MustCompile(`(?i)broken.?pipe`),
+	regexp.MustCompile(`(?i)stream.?(?:reset|closed)`),
 	regexp.MustCompile(`(?i)overloaded`),
 	regexp.MustCompile(`(?i)CannotParse|extra data after|invalid.*JSON|unmarshal.*error`),
 }
@@ -139,6 +142,10 @@ var contextOverflowPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)content.?too.?large`),
 	regexp.MustCompile(`(?i)max.?tokens`),
 	regexp.MustCompile(`(?i)exceeds.*model.*limit`),
+	regexp.MustCompile(`(?i)input tokens? exceeds? the model'?s? (?:configured )?(?:context|input) limit`),
+	regexp.MustCompile(`(?i)too large for the model'?s? (?:configured )?input limit`),
+	regexp.MustCompile(`(?i)exceeded this model context window limit`),
+	regexp.MustCompile(`(?i)model_context_window_exceeded`),
 }
 
 // IsRetryableError returns true if the error is transient and worth retrying.

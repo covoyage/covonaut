@@ -56,9 +56,14 @@ func (a *Agent) recordObservedResponseUsage(ctx context.Context, model string, r
 }
 
 func (a *Agent) callProviderWithOutputRecovery(ctx context.Context, request *ProviderRequest) (*ProviderResponse, error) {
+	return a.callProviderWithOutputRecoveryBudget(ctx, request, nil)
+}
+
+func (a *Agent) callProviderWithOutputRecoveryBudget(ctx context.Context, request *ProviderRequest, stalledEmptyRetries *int) (*ProviderResponse, error) {
 	a.configMu.RLock()
 	enabled, maxRetries := a.outputRecoveryEnabled, a.outputRecoveryRetries
 	a.configMu.RUnlock()
+	maxStalled := max(maxRetries, 1) * 2
 	for attempt := 0; ; attempt++ {
 		response, err := a.callProviderWithRetry(ctx, request)
 		if err != nil || !enabled || usableModelOutput(response) {
@@ -78,6 +83,12 @@ func (a *Agent) callProviderWithOutputRecovery(ctx context.Context, request *Pro
 		}
 		if unsafe {
 			return response, fmt.Errorf("%w; response may contain tool effects and was not replayed", ErrInvalidModelOutput)
+		}
+		if stalledEmptyRetries != nil {
+			*stalledEmptyRetries++
+			if *stalledEmptyRetries > maxStalled {
+				return response, fmt.Errorf("%w after %d stalled empty attempts without progress", ErrInvalidModelOutput, *stalledEmptyRetries)
+			}
 		}
 		if attempt >= maxRetries {
 			return response, fmt.Errorf("%w after %d attempts", ErrInvalidModelOutput, attempt+1)

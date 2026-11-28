@@ -151,3 +151,29 @@ func TestOutputRecoveryCancellationDoesNotRetry(t *testing.T) {
 		t.Fatal("cancelled empty output retried")
 	}
 }
+
+func TestOutputRecoveryBoundsAlternatingErrorToolAndEmptyTurns(t *testing.T) {
+	calls := 0
+	provider := registrationProvider{complete: func(context.Context, *ProviderRequest) (*ProviderResponse, error) {
+		calls++
+		// Alternate between empty responses and a failing tool call:
+		// without progress-gated reset, empty retries would reset every turn forever.
+		if calls%2 == 1 {
+			return &ProviderResponse{}, nil
+		}
+		return &ProviderResponse{ToolCalls: []ToolCall{{ID: "bad", Name: "always_fails", Arguments: "{}"}}}, nil
+	}}
+	agent := New(NewConfig(WithProvider(provider), WithMaxTurns(20)))
+	agent.RegisterTools(&Tool{Name: "always_fails", Func: func(context.Context, json.RawMessage) (any, error) {
+		return nil, errors.New("rejected")
+	}})
+	if err := agent.SetOutputRecoveryRetries(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agent.Run(context.Background(), "task"); !errors.Is(err, ErrInvalidModelOutput) {
+		t.Fatalf("expected ErrInvalidModelOutput when alternating error tools and empty responses, got %v (calls=%d)", err, calls)
+	}
+	if calls > 10 {
+		t.Fatalf("alternating error-tool/empty loop ran too many calls: %d", calls)
+	}
+}

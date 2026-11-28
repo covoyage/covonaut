@@ -31,6 +31,7 @@ type responsesRequest struct {
 	PreviousResponseID string               `json:"previous_response_id,omitempty"`
 	Store              *bool                `json:"store,omitempty"`
 	Reasoning          *responsesReasoning  `json:"reasoning,omitempty"`
+	Include            []string             `json:"include,omitempty"`
 }
 
 type responsesTextConfig struct {
@@ -104,14 +105,45 @@ type responsesError struct {
 }
 
 type responsesOutputItem struct {
-	Type      string                   `json:"type"`
-	ID        string                   `json:"id,omitempty"`
-	Status    string                   `json:"status,omitempty"`
-	Role      string                   `json:"role,omitempty"`
-	Content   []responsesOutputContent `json:"content,omitempty"`
-	Name      string                   `json:"name,omitempty"`
-	CallID    string                   `json:"call_id,omitempty"`
-	Arguments string                   `json:"arguments,omitempty"`
+	Type             string                   `json:"type"`
+	ID               string                   `json:"id,omitempty"`
+	Status           string                   `json:"status,omitempty"`
+	Role             string                   `json:"role,omitempty"`
+	Content          []responsesOutputContent `json:"content,omitempty"`
+	Summary          []responsesOutputContent `json:"summary,omitempty"`
+	EncryptedContent string                   `json:"encrypted_content,omitempty"`
+	Name             string                   `json:"name,omitempty"`
+	CallID           string                   `json:"call_id,omitempty"`
+	Arguments        string                   `json:"arguments,omitempty"`
+}
+
+func reasoningSummaryText(summary []responsesOutputContent) string {
+	var parts []string
+	for _, s := range summary {
+		if s.Text != "" {
+			parts = append(parts, s.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func responsesReasoningInputItem(bl agentcore.ContentBlock) map[string]any {
+	summary := []map[string]string{}
+	if bl.Text != "" {
+		summary = append(summary, map[string]string{
+			"type": "summary_text",
+			"text": bl.Text,
+		})
+	}
+	item := map[string]any{
+		"type":              "reasoning",
+		"summary":           summary,
+		"encrypted_content": bl.Signature,
+	}
+	if bl.ItemID != "" {
+		item["id"] = bl.ItemID
+	}
+	return item
 }
 
 type responsesOutputContent struct {
@@ -194,6 +226,13 @@ func ToResponsesInput(msgs []agentcore.Message) any {
 			}
 
 		case agentcore.RoleAssistant:
+			// Replay stateless encrypted reasoning items grouped right before
+			// the assistant tool calls or message they produced.
+			for _, bl := range m.Blocks {
+				if bl.Kind == agentcore.BlockKindThinking && bl.Signature != "" {
+					items = append(items, responsesReasoningInputItem(bl))
+				}
+			}
 			if len(m.ToolCalls) > 0 {
 				for _, tc := range m.ToolCalls {
 					items = append(items, map[string]any{
@@ -322,6 +361,7 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 			Name    string
 			ArgsBuf strings.Builder
 		}
+		streamedReasoningSummary := false
 
 		scanner := bufio.NewScanner(httpResp.Body)
 		for scanner.Scan() {
@@ -360,13 +400,31 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 					return
 				}
 
+			case "response.reasoning_summary_text.delta":
+				if evt.Delta != "" {
+					streamedReasoningSummary = true
+					sd := agentcore.StreamDelta{
+						Blocks: []agentcore.ContentBlock{{
+							Kind: agentcore.BlockKindThinking,
+							Text: evt.Delta,
+						}},
+					}
+					select {
+					case ch <- sd:
+					case <-ctx.Done():
+						return
+					}
+				}
+
 			case "response.function_call_arguments.delta":
 				currentFunctionCall.ArgsBuf.WriteString(evt.Delta)
 
 			case "response.output_item.added":
 				var item responsesOutputItem
 				if err := json.Unmarshal(evt.Item, &item); err == nil {
-					if item.Type == "function_call" {
+					if item.Type == "reasoning" {
+						streamedReasoningSummary = false
+					} else if item.Type == "function_call" {
 						currentFunctionCall.ID = item.ID
 						currentFunctionCall.CallID = item.CallID
 						currentFunctionCall.Name = item.Name
@@ -377,7 +435,26 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 			case "response.output_item.done":
 				var item responsesOutputItem
 				if err := json.Unmarshal(evt.Item, &item); err == nil {
-					if item.Type == "function_call" && item.CallID != "" {
+					if item.Type == "reasoning" && (item.EncryptedContent != "" || len(item.Summary) > 0) {
+						summary := ""
+						if !streamedReasoningSummary {
+							summary = reasoningSummaryText(item.Summary)
+						}
+						streamedReasoningSummary = false
+						sd := agentcore.StreamDelta{
+							Blocks: []agentcore.ContentBlock{{
+								Kind:      agentcore.BlockKindThinking,
+								Text:      summary,
+								Signature: item.EncryptedContent,
+								ItemID:    item.ID,
+							}},
+						}
+						select {
+						case ch <- sd:
+						case <-ctx.Done():
+							return
+						}
+					} else if item.Type == "function_call" && item.CallID != "" {
 						args := currentFunctionCall.ArgsBuf.String()
 						if args == "" {
 							args = item.Arguments
@@ -469,6 +546,7 @@ func (p *Provider) buildResponsesRequest(req *agentcore.ProviderRequest, msgs []
 		}
 		if reasoning.Effort != "" || reasoning.Summary != "" {
 			rr.Reasoning = reasoning
+			rr.Include = []string{"reasoning.encrypted_content"}
 		}
 	}
 
@@ -490,6 +568,16 @@ func (p *Provider) convertResponsesOutput(resp *responsesResponse, req *agentcor
 
 	for _, item := range resp.Output {
 		switch item.Type {
+		case "reasoning":
+			summary := reasoningSummaryText(item.Summary)
+			if summary != "" || item.EncryptedContent != "" {
+				out.Blocks = append(out.Blocks, agentcore.ContentBlock{
+					Kind:      agentcore.BlockKindThinking,
+					Text:      summary,
+					Signature: item.EncryptedContent,
+					ItemID:    item.ID,
+				})
+			}
 		case "message":
 			for _, c := range item.Content {
 				if c.Type == "output_text" {

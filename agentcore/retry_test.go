@@ -73,6 +73,8 @@ func TestIsRetryableConnectionErrors(t *testing.T) {
 		"gateway timeout",
 		"bad gateway",
 		"overloaded: too many requests",
+		"stream read failed: unexpected EOF",
+		"write tcp: broken pipe",
 	}
 	for _, c := range cases {
 		if !IsRetryableError(errors.New(c)) {
@@ -93,6 +95,10 @@ func TestIsContextOverflowError(t *testing.T) {
 		"content too large for context",
 		"max tokens exceeded",
 		"exceeds model token limit",
+		"[400003] Input tokens exceed the model context limit.",
+		"The number of input tokens exceeds the model's context limit.",
+		"This text request is too large for the model's configured input limit.",
+		"model_context_window_exceeded",
 	}
 	for _, c := range cases {
 		if !IsContextOverflowError(errors.New(c)) {

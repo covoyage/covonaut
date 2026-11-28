@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime"
+	"net/http"
 	"net/url"
 	"path"
 	"strings"
@@ -34,6 +35,58 @@ func textMIME(value string) bool {
 	m, _, err := mime.ParseMediaType(value)
 	return err == nil && (strings.HasPrefix(m, "text/") || m == "application/json" ||
 		m == "application/xml" || strings.HasSuffix(m, "+json") || strings.HasSuffix(m, "+xml"))
+}
+
+// inferResourceBlobMIME infers an omitted ACP resource blob MIME type from a
+// data URI prefix, filename extension, or content signature.
+func inferResourceBlobMIME(rawURI string, data []byte) string {
+	if strings.HasPrefix(rawURI, "data:") {
+		rest := strings.TrimPrefix(rawURI, "data:")
+		if idx := strings.IndexByte(rest, ','); idx > 0 {
+			header := strings.TrimSuffix(rest[:idx], ";base64")
+			if header != "" {
+				if m, _, err := mime.ParseMediaType(header); err == nil && m != "" {
+					return m
+				}
+			}
+		}
+	}
+	if u, err := url.Parse(rawURI); err == nil {
+		if ext := strings.ToLower(path.Ext(u.Path)); ext != "" {
+			if byExt := mime.TypeByExtension(ext); byExt != "" {
+				if m, _, err := mime.ParseMediaType(byExt); err == nil && m != "" {
+					return m
+				}
+			}
+			switch ext {
+			case ".md", ".markdown":
+				return "text/markdown"
+			case ".go", ".rs", ".ts", ".tsx", ".jsx", ".py", ".rb", ".sh", ".yaml", ".yml", ".toml", ".sql", ".ini", ".env", ".txt":
+				return "text/plain"
+			case ".json":
+				return "application/json"
+			case ".xml":
+				return "application/xml"
+			case ".png":
+				return "image/png"
+			case ".jpg", ".jpeg":
+				return "image/jpeg"
+			case ".gif":
+				return "image/gif"
+			case ".webp":
+				return "image/webp"
+			}
+		}
+	}
+	if len(data) > 0 {
+		detected := http.DetectContentType(data)
+		if m, _, err := mime.ParseMediaType(detected); err == nil {
+			if imageMIME(m) || (textMIME(m) && m != "") {
+				return m
+			}
+		}
+	}
+	return ""
 }
 
 func parsePrompt(blocks []json.RawMessage, supports func(string) bool) (agentcore.Message, error) {
@@ -115,12 +168,17 @@ func parsePrompt(blocks []json.RawMessage, supports func(string) bool) (agentcor
 				if err != nil {
 					return message, invalid("resource blob must be base64")
 				}
-				if textMIME(r.MIMEType) && r.MIMEType != "" {
+				mediaType := r.MIMEType
+				if mediaType == "" {
+					mediaType = inferResourceBlobMIME(r.URI, data)
+					block.MediaType = mediaType
+				}
+				if textMIME(mediaType) && mediaType != "" {
 					if !utf8.Valid(data) {
 						return message, invalid("text resource blob must contain UTF-8")
 					}
 					block.Text = string(data)
-				} else if imageMIME(r.MIMEType) && len(data) > 0 {
+				} else if imageMIME(mediaType) && len(data) > 0 {
 					block.Blob = *r.Blob
 				} else {
 					return message, invalid("unsupported binary resource MIME type")

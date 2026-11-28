@@ -90,26 +90,27 @@ type Config struct {
 
 // Agent is the core runtime that orchestrates LLM calls and tool execution.
 type Agent struct {
-	config                Config
-	configMu              sync.RWMutex
-	initErr               error
-	state                 *AgentState
-	registry              *Registry
-	executor              *Executor
-	eventBus              *EventBus
-	ownsEventBus          bool
-	steering              *messageQueue
-	followUp              *messageQueue
-	extensions            *ExtensionRegistry
-	contextEngine         ContextEngine
-	engineReg             *EngineRegistry
-	interrupted           *InterruptReason
-	failoverMu            sync.Mutex
-	lastTarget            *ModelTarget
-	compactionMu          sync.Mutex
-	compactionCommitter   func(context.Context) (func(context.Context, StateSnapshot) error, error)
-	outputRecoveryEnabled bool
-	outputRecoveryRetries int
+	config                 Config
+	configMu               sync.RWMutex
+	initErr                error
+	state                  *AgentState
+	registry               *Registry
+	executor               *Executor
+	eventBus               *EventBus
+	ownsEventBus           bool
+	steering               *messageQueue
+	followUp               *messageQueue
+	extensions             *ExtensionRegistry
+	contextEngine          ContextEngine
+	engineReg              *EngineRegistry
+	interrupted            *InterruptReason
+	failoverMu             sync.Mutex
+	lastTarget             *ModelTarget
+	compactionMu           sync.Mutex
+	compactionCommitter    func(context.Context) (func(context.Context, StateSnapshot) error, error)
+	outputRecoveryEnabled  bool
+	outputRecoveryRetries  int
+	lastToolBatchSucceeded bool
 }
 
 func New(cfg Config) *Agent {
@@ -700,6 +701,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 	var streamRepeatAttempts int64
 	var textRecoveryAttempts int64
 	var toolRecoveryAttempts int64
+	var stalledEmptyRetries int
 	runCtx := ctx
 	var toolStep *toolRegistrationStep
 	defer func() {
@@ -800,7 +802,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				}
 			}
 
-			resp, err := a.callProviderWithOutputRecovery(ctx, req)
+			resp, err := a.callProviderWithOutputRecoveryBudget(ctx, req, &stalledEmptyRetries)
 			if err != nil {
 				// Context overflow: attempt compaction then retry once
 				if IsContextOverflowError(err) && a.config.ContextWindow > 0 {
@@ -815,7 +817,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 							return "", previewErr
 						}
 						req.Messages = refreshed.Messages
-						resp, err = a.callProviderWithOutputRecovery(ctx, req)
+						resp, err = a.callProviderWithOutputRecoveryBudget(ctx, req, &stalledEmptyRetries)
 					} else {
 						err = errors.Join(err, fmt.Errorf("context compaction failed: %w", compErr))
 					}
@@ -924,6 +926,9 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 			}
 
 			if len(resp.ToolCalls) == 0 {
+				if strings.TrimSpace(resp.Content) != "" || json.Valid(resp.Structured) {
+					stalledEmptyRetries = 0
+				}
 				finalOutput = resp.Content
 				a.state.SetStatus(StatusFinished)
 				a.emit(ctx, &TurnEndEvent{
@@ -1000,6 +1005,9 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				a.state.SetStatus(StatusError)
 				a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: ne})
 				return "", ne
+			}
+			if a.lastToolBatchSucceeded {
+				stalledEmptyRetries = 0
 			}
 
 			// Context cancellation during tool execution — exit cleanly.
@@ -1705,12 +1713,16 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 	results = offloadToolResults(ctx, a.config.ArtifactOffload, results)
 
 	var interruptReason *InterruptReason
+	a.lastToolBatchSucceeded = false
 	for i, tc := range calls {
 		r := results[i]
 
 		// Skip unexecuted tools (serial mode stopped early after interrupt).
 		if r.ToolCallID == "" && r.ToolName == "" && r.Result == "" && r.Err == nil {
 			continue
+		}
+		if r.Err == nil {
+			a.lastToolBatchSucceeded = true
 		}
 
 		content := r.Result

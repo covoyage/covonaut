@@ -44,6 +44,8 @@ type Server struct {
 	urlFlows     map[string]urlFlow
 	nextURLID    atomic.Uint64
 	urlClosed    bool
+	unpromptedMu sync.Mutex
+	unprompted   map[string]struct{}
 }
 
 // acpResponse carries a routed client response to a waiting outbound request.
@@ -667,6 +669,7 @@ func (s *Server) handleNewSessionContext(ctx context.Context, req *JSONRPCReques
 		s.writeError(req.ID, -32603, "Internal error", err.Error())
 		return
 	}
+	s.markUnprompted(state.SessionID)
 
 	result := NewSessionResult{
 		SessionID:     state.SessionID,
@@ -844,7 +847,10 @@ func (s *Server) handleSessionRelease(ctx context.Context, req *JSONRPCRequest) 
 	}
 	var err error
 	if req.Method == "session/delete" {
+		s.clearUnprompted(params.SessionID)
 		err = s.sessionMgr.DeleteSession(ctx, params.SessionID)
+	} else if s.takeUnprompted(params.SessionID) {
+		err = s.sessionMgr.closeOrDiscardUnpromptedSession(ctx, params.SessionID)
 	} else {
 		err = s.sessionMgr.CloseSession(ctx, params.SessionID)
 	}
@@ -853,6 +859,32 @@ func (s *Server) handleSessionRelease(ctx context.Context, req *JSONRPCRequest) 
 		return
 	}
 	s.writeResponse(req.ID, struct{}{})
+}
+
+func (s *Server) markUnprompted(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.unpromptedMu.Lock()
+	if s.unprompted == nil {
+		s.unprompted = make(map[string]struct{})
+	}
+	s.unprompted[sessionID] = struct{}{}
+	s.unpromptedMu.Unlock()
+}
+
+func (s *Server) clearUnprompted(sessionID string) {
+	s.unpromptedMu.Lock()
+	delete(s.unprompted, sessionID)
+	s.unpromptedMu.Unlock()
+}
+
+func (s *Server) takeUnprompted(sessionID string) bool {
+	s.unpromptedMu.Lock()
+	_, ok := s.unprompted[sessionID]
+	delete(s.unprompted, sessionID)
+	s.unpromptedMu.Unlock()
+	return ok
 }
 
 func (s *Server) handleListSessions(req *JSONRPCRequest) {
@@ -935,6 +967,7 @@ func (s *Server) handlePrompt(ctx context.Context, req *JSONRPCRequest) {
 		s.writeError(req.ID, -32000, "Session already running", "cancel the active prompt before starting another")
 		return
 	}
+	s.clearUnprompted(params.SessionID)
 	var supports func(string) bool
 	if factory, ok := s.sessionMgr.agentFactory.(PromptCapabilitiesFactory); ok {
 		if _, rich := state.Agent.(RichPromptAgent); rich {

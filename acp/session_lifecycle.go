@@ -113,6 +113,56 @@ func (sm *SessionManager) CloseSession(ctx context.Context, id string) error {
 	return nil
 }
 
+// closeOrDiscardUnpromptedSession closes a session opened via session/new that
+// never received a prompt. When it still has no messages and lifecycle deletion
+// is available, its empty persisted records are removed instead of leaving an
+// unused session behind.
+func (sm *SessionManager) closeOrDiscardUnpromptedSession(ctx context.Context, id string) error {
+	factory, hasFactoryDelete := sm.agentFactory.(SessionLifecycleFactory)
+	store, hasStoreDelete := sm.sessionStore.(SessionMetaDeleter)
+	if !hasFactoryDelete || !hasStoreDelete {
+		return sm.CloseSession(ctx, id)
+	}
+	sm.lifecycleMu.Lock()
+	defer sm.lifecycleMu.Unlock()
+	state := sm.GetSession(id)
+	if state == nil {
+		return nil
+	}
+	if err := waitSession(ctx, state); err != nil {
+		return err
+	}
+	defer func() {
+		state.mu.Lock()
+		state.closing = false
+		state.mu.Unlock()
+	}()
+	if state.Agent != nil && state.Agent.Core() != nil && len(state.Agent.Core().State().Messages()) > 0 {
+		if err := sm.saveHistory(ctx, state); err != nil {
+			return fmt.Errorf("save history before close: %w", err)
+		}
+		if err := sm.saveSessionMeta(state); err != nil {
+			return err
+		}
+		closeSessionAgent(state.Agent)
+		sm.mu.Lock()
+		delete(sm.sessions, id)
+		sm.mu.Unlock()
+		return nil
+	}
+	if err := factory.DeleteAgentSession(ctx, id); err != nil && !missingSession(err) {
+		sm.logger.Warn("ACP could not remove unused session history on close", "session_id", id, "err", err)
+	}
+	closeSessionAgent(state.Agent)
+	sm.mu.Lock()
+	delete(sm.sessions, id)
+	sm.mu.Unlock()
+	if err := store.DeleteSessionMeta(id); err != nil && !missingSession(err) {
+		sm.logger.Warn("ACP could not remove unused session metadata on close", "session_id", id, "err", err)
+	}
+	return nil
+}
+
 func missingSession(err error) bool {
 	var missing interface{ ACPSessionNotFound() bool }
 	return errors.Is(err, ErrSessionNotFound) || errors.Is(err, os.ErrNotExist) ||

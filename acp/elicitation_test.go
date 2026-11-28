@@ -197,3 +197,28 @@ func TestFormResponsesAreConnectionLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFormElicitationAllowsClosedCredentialWordedChoicesOnly(t *testing.T) {
+	writer := formTestWriter{requests: make(chan JSONRPCRequest, 2)}
+	server := NewServer(ServerConfig{Writer: writer})
+	server.clientCaps = &ClientCapabilities{Elicitation: &ElicitationCapabilities{Form: &struct{}{}}}
+
+	closedChoice := json.RawMessage(`{"type":"object","properties":{"auth_token_type":{"type":"string","oneOf":[{"const":"jwt","title":"JWT Token"},{"const":"oauth","title":"OAuth"}]},"rotate_secret":{"type":"boolean"}}}`)
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.requestForm(t.Context(), "session", "", "Which token format should we use?", closedChoice)
+		done <- err
+	}()
+	req := <-writer.requests
+	server.deliverClientResponse(req.ID, []byte(`{"jsonrpc":"2.0","id":"acp-out-1","result":{"action":"accept","content":{"auth_token_type":"jwt","rotate_secret":true}}}`))
+	if err := <-done; err != nil {
+		t.Fatalf("closed choice with credential wording should be allowed: %v", err)
+	}
+
+	// Mixing a closed choice with a free-text field under a credential-worded prompt must still be rejected.
+	mixed := json.RawMessage(`{"type":"object","properties":{"auth_token_type":{"type":"string","oneOf":[{"const":"jwt"}]},"response_custom":{"type":"string"}}}`)
+	if _, err := server.requestForm(t.Context(), "session", "", "Which token format should we use?", mixed); err == nil {
+		t.Fatal("mixed free-text form with credential wording must be rejected")
+	}
+}
+
