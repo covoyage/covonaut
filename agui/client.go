@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // StreamEvent represents one parsed SSE frame received from an AG-UI server.
@@ -44,9 +45,11 @@ func WithHeader(key, value string) ClientOption {
 
 // NewClient creates an AG-UI client pointing at endpoint (e.g. "https://host/agui").
 func NewClient(endpoint string, opts ...ClientOption) *Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second
 	c := &Client{
 		endpoint:   strings.TrimRight(endpoint, "/"),
-		httpClient: http.DefaultClient,
+		httpClient: &http.Client{Transport: transport},
 		headers:    make(http.Header),
 	}
 	for _, opt := range opts {
