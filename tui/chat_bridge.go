@@ -162,7 +162,7 @@ func composeChatFilter(cfg chat.ChatAppConfig) func(core.Component, core.Msg) co
 		if !ok {
 			return msg
 		}
-		if paste.Text == "" || (len(paste.Text) < 4 && paste.Text == "\r") {
+		if paste.Text == "" {
 			if onImage != nil {
 				onImage()
 				return nil

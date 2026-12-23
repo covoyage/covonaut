@@ -186,8 +186,8 @@ func TestServerStreamChatEmitsMCPEvents(t *testing.T) {
 
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:      "stub",
-			Provider:   &serverMCPToolProvider{},
+			Model:    "stub",
+			Provider: &serverMCPToolProvider{},
 		},
 		Extensions: []agentcore.Extension{ext},
 	})
@@ -255,12 +255,12 @@ func TestServerStreamChatEmitsSkillLoadedEvent(t *testing.T) {
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills: []skill.Skill{{
-			Name:        "planner",
-			Description: "Plans work",
-			FilePath:    "/skills/planner/SKILL.md",
-			BaseDir:     "/skills/planner",
-			Body:        "Plan carefully.",
-		}},
+				Name:        "planner",
+				Description: "Plans work",
+				FilePath:    "/skills/planner/SKILL.md",
+				BaseDir:     "/skills/planner",
+				Body:        "Plan carefully.",
+			}},
 		},
 	})
 
@@ -289,8 +289,8 @@ func TestServerStreamChatStructuredEventsDecode(t *testing.T) {
 
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:      "stub",
-			Provider:   &serverMCPToolProvider{},
+			Model:    "stub",
+			Provider: &serverMCPToolProvider{},
 		},
 		Extensions: []agentcore.Extension{ext},
 	})
@@ -617,8 +617,8 @@ func TestServerStreamChatEmitsHTTPMCPReconnectEvents(t *testing.T) {
 
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:      "stub",
-			Provider:   &serverMCPToolProvider{},
+			Model:    "stub",
+			Provider: &serverMCPToolProvider{},
 		},
 		Extensions: []agentcore.Extension{ext},
 	})
@@ -745,8 +745,8 @@ func TestServerStreamChatEmitsHTTPMCPTransportErrorEvents(t *testing.T) {
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:      "stub",
-			Provider:   provider,
+			Model:    "stub",
+			Provider: provider,
 		},
 		Extensions: []agentcore.Extension{ext},
 	})
@@ -870,7 +870,7 @@ func TestServerChatThreadPersistsConversationState(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    store,
+		Store: store,
 	})
 
 	first := postChat(t, srv.Handler(), ChatRequest{Message: "hello", ThreadID: "thread-1"})
@@ -894,7 +894,7 @@ func TestServerChatWithoutThreadRemainsStateless(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    store,
+		Store: store,
 	})
 
 	first := postChat(t, srv.Handler(), ChatRequest{Message: "hello"})
@@ -916,7 +916,7 @@ func TestServerChatThreadOverridesCheckpointThreadID(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    store,
+		Store: store,
 		Checkpoint: &agentcore.CheckpointSettings{
 			Saver:    checkpoints,
 			ThreadID: "default-thread",
@@ -942,10 +942,10 @@ func TestServerChatUsesDefaultThinkingConfig(t *testing.T) {
 			Model:    "stub",
 			Provider: provider,
 			Thinking: &agentcore.ThinkingConfig{
-			Display: agentcore.ThinkingDisplaySummarized,
-			Effort:  agentcore.ThinkingEffortMedium,
-			Budget:  1024,
-		},
+				Display: agentcore.ThinkingDisplaySummarized,
+				Effort:  agentcore.ThinkingEffortMedium,
+				Budget:  1024,
+			},
 		},
 	})
 
@@ -974,10 +974,10 @@ func TestServerChatRequestThinkingOverridesDefault(t *testing.T) {
 			Model:    "stub",
 			Provider: provider,
 			Thinking: &agentcore.ThinkingConfig{
-			Display: agentcore.ThinkingDisplaySummarized,
-			Effort:  agentcore.ThinkingEffortHigh,
-			Budget:  4096,
-		},
+				Display: agentcore.ThinkingDisplaySummarized,
+				Effort:  agentcore.ThinkingEffortHigh,
+				Budget:  4096,
+			},
 		},
 	})
 
@@ -1017,11 +1017,11 @@ func TestServerThreadThinkingEndpointsAndChatInheritance(t *testing.T) {
 			Model:    "stub",
 			Provider: provider,
 			Thinking: &agentcore.ThinkingConfig{
-			Display: agentcore.ThinkingDisplayOmitted,
-			Effort:  agentcore.ThinkingEffortLow,
+				Display: agentcore.ThinkingDisplayOmitted,
+				Effort:  agentcore.ThinkingEffortLow,
+			},
 		},
-		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
 
 	thread := postChat(t, srv.Handler(), ChatRequest{Message: "hello"})
@@ -1085,23 +1085,23 @@ func TestServerThreadConfigEndpointsAndRequestOverride(t *testing.T) {
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills: []skill.Skill{
-			{
-				Name:        "thread-skill",
-				Description: "Thread selected skill",
-				FilePath:    "/skills/thread/SKILL.md",
-				BaseDir:     "/skills/thread",
-				Body:        "Thread skill body",
-			},
-			{
-				Name:        "request-skill",
-				Description: "Request selected skill",
-				FilePath:    "/skills/request/SKILL.md",
-				BaseDir:     "/skills/request",
-				Body:        "Request skill body",
+				{
+					Name:        "thread-skill",
+					Description: "Thread selected skill",
+					FilePath:    "/skills/thread/SKILL.md",
+					BaseDir:     "/skills/thread",
+					Body:        "Thread skill body",
+				},
+				{
+					Name:        "request-skill",
+					Description: "Request selected skill",
+					FilePath:    "/skills/request/SKILL.md",
+					BaseDir:     "/skills/request",
+					Body:        "Request skill body",
+				},
 			},
 		},
-		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
 
 	thread := postChat(t, srv.Handler(), ChatRequest{Message: "hello"})
@@ -1185,31 +1185,32 @@ func TestServerSkillRegistryEndpoints(t *testing.T) {
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills: []skill.Skill{
-			{
-				Name:        "planner",
-				Description: "Plans work",
-				FilePath:    "/skills/planner/SKILL.md",
-				BaseDir:     "/skills/planner",
-				Body:        "secret body should not be exposed",
-				Metadata: map[string]string{
-					"category": "planning",
+				{
+					Name:        "planner",
+					Description: "Plans work",
+					FilePath:    "/skills/planner/SKILL.md",
+					BaseDir:     "/skills/planner",
+					Body:        "secret body should not be exposed",
+					Metadata: map[string]string{
+						"category": "planning",
+					},
+				},
+				{
+					Name:                   "debugger",
+					Description:            "Debugs failures",
+					FilePath:               "/skills/debugger/SKILL.md",
+					BaseDir:                "/skills/debugger",
+					DisableModelInvocation: true,
 				},
 			},
-			{
-				Name:                   "debugger",
-				Description:            "Debugs failures",
-				FilePath:               "/skills/debugger/SKILL.md",
-				BaseDir:                "/skills/debugger",
-				DisableModelInvocation: true,
-			},
-		},
 			SelectedSkills: []string{"planner"},
 			SkillDiagnostics: []skill.Diagnostic{
-			{Path: "/skills/debugger/SKILL.md", Message: "name does not match parent directory"},
-			{Path: "/skills/planner/SKILL.md", Message: "description exceeds 1024 characters (1100)"},
-		},
+				{Path: "/skills/debugger/SKILL.md", Message: "name does not match parent directory"},
+				{Path: "/skills/planner/SKILL.md", Message: "description exceeds 1024 characters (1100)"},
+			},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 
 	var skillsResp SkillsResponse
 	getJSON(t, srv.Handler(), http.MethodGet, "/api/skills", &skillsResp, http.StatusOK)
@@ -1262,13 +1263,14 @@ func TestServerSkillStatusReflectsThreadOverride(t *testing.T) {
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills: []skill.Skill{
-			{Name: "planner", Description: "Plans work", FilePath: "/skills/planner/SKILL.md", BaseDir: "/skills/planner"},
-			{Name: "debugger", Description: "Debugs failures", FilePath: "/skills/debugger/SKILL.md", BaseDir: "/skills/debugger"},
-		},
+				{Name: "planner", Description: "Plans work", FilePath: "/skills/planner/SKILL.md", BaseDir: "/skills/planner"},
+				{Name: "debugger", Description: "Debugs failures", FilePath: "/skills/debugger/SKILL.md", BaseDir: "/skills/debugger"},
+			},
 			SelectedSkills: []string{"planner"},
 		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 
 	thread := postChat(t, srv.Handler(), ChatRequest{Message: "hello"})
 	var putResp ThreadConfigResponse
@@ -1307,8 +1309,8 @@ Planner body`)
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:            "stub",
-			Provider:         historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:  initialSkills,
@@ -1317,6 +1319,7 @@ Planner body`)
 			SkillPaths:       []string{root},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 
 	mustWriteSkillFixture(t, filepath.Join(root, "debugger", "SKILL.md"), `---
 name: debugger
@@ -1381,8 +1384,8 @@ Debugger body`)
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:            "stub",
-			Provider:         historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:  initialSkills,
@@ -1390,6 +1393,7 @@ Debugger body`)
 			SkillPaths:       []string{root},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 	defer srv.Close()
 
 	mustWriteSkillFixture(t, filepath.Join(root, "planner", "SKILL.md"), `---
@@ -1442,8 +1446,8 @@ Missing description`)
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:            "stub",
-			Provider:         historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:  initialSkills,
@@ -1451,6 +1455,7 @@ Missing description`)
 			SkillPaths:       []string{root},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 	defer srv.Close()
 
 	mustWriteSkillFixture(t, filepath.Join(root, "broken", "SKILL.md"), `---
@@ -1485,8 +1490,8 @@ Planner body`)
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:            "stub",
-			Provider:         historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:  initialSkills,
@@ -1494,6 +1499,7 @@ Planner body`)
 			SkillPaths:       []string{root},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 	defer srv.Close()
 
 	events := make(chan agentcore.SkillsReloadedEvent, 1)
@@ -1548,8 +1554,8 @@ Planner body`)
 	}
 	srv := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:            "stub",
-			Provider:         historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:  initialSkills,
@@ -1557,6 +1563,7 @@ Planner body`)
 			SkillPaths:       []string{root},
 		},
 	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
 	defer srv.Close()
 
 	httpSrv := httptest.NewServer(srv.Handler())
@@ -1628,8 +1635,8 @@ Planner body`)
 
 	disabled := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:                   "stub",
-			Provider:                historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:         loadedSkills,
@@ -1654,8 +1661,8 @@ Planner body`)
 
 	protected := New(agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
-			Model:             "stub",
-			Provider:          historyProvider{},
+			Model:    "stub",
+			Provider: historyProvider{},
 		},
 		SkillConfig: agentcore.SkillConfig{
 			AvailableSkills:   loadedSkills,
@@ -1697,7 +1704,7 @@ func TestServerThreadEndpointsWithSessionStore(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
 
 	postChat(t, srv.Handler(), ChatRequest{Message: "hello", ThreadID: "thread-a"})
@@ -1797,7 +1804,7 @@ func TestServerChatAutoCreatesThreadForSessionStore(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
 
 	first := postChat(t, srv.Handler(), ChatRequest{Message: "hello"})
@@ -1828,7 +1835,7 @@ func TestServerCreateThreadEndpoint(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    threadStore,
+		Store: threadStore,
 	})
 
 	var threadResp session.ThreadSnapshot
@@ -1856,7 +1863,7 @@ func TestServerThreadEndpointsRequireThreadCapableStore(t *testing.T) {
 			Model:    "stub",
 			Provider: historyProvider{},
 		},
-		Store:    newMemoryStore(),
+		Store: newMemoryStore(),
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/threads", nil)
@@ -2286,6 +2293,153 @@ func reverseServerMCPString(v string) string {
 type sseEventRecord struct {
 	Event string
 	Data  json.RawMessage
+}
+
+func TestServerSkillAPIFailsClosedWithoutToken(t *testing.T) {
+	srv := New(agentcore.Config{
+		ModelConfig: agentcore.ModelConfig{
+			Model:    "stub",
+			Provider: historyProvider{},
+		},
+	})
+	defer srv.Close()
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/api/skills"},
+		{http.MethodGet, "/api/skills/diagnostics"},
+		{http.MethodGet, "/api/skills/status"},
+		{http.MethodGet, "/api/skills/events"},
+		{http.MethodPost, "/api/skills/reload"},
+	} {
+		resp := doRequest(t, srv.Handler(), ep.method, ep.path, nil, nil)
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s status = %d want 401 body=%s", ep.method, ep.path, resp.Code, resp.Body.String())
+		}
+	}
+}
+
+func TestServerAPIAuthTokenAndCORS(t *testing.T) {
+	srv := New(agentcore.Config{
+		ModelConfig: agentcore.ModelConfig{
+			Model:    "stub",
+			Provider: historyProvider{},
+		},
+	})
+	defer srv.Close()
+	srv.SetAuthToken("api-secret")
+	srv.SetCORS(CORSConfig{
+		AllowOrigins:     []string{"https://app.example"},
+		AllowCredentials: true,
+	})
+	h := srv.Handler()
+
+	// Unauthenticated request rejected.
+	resp := doRequest(t, h, http.MethodPost, "/api/chat", map[string]any{"message": "hi"}, nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth chat status = %d body=%s", resp.Code, resp.Body.String())
+	}
+	resp = doRequest(t, h, http.MethodGet, "/api/threads", nil, nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth threads status = %d", resp.Code)
+	}
+	resp = doRequest(t, h, http.MethodGet, "/api/states", nil, nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth states status = %d", resp.Code)
+	}
+	resp = doRequest(t, h, http.MethodGet, "/agui/info", nil, nil)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth agui status = %d", resp.Code)
+	}
+
+	// Allowed-origin OPTIONS preflight succeeds without auth.
+	preflight := doRequest(t, h, http.MethodOptions, "/api/chat", nil, map[string]string{
+		"Origin": "https://app.example",
+	})
+	if preflight.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d", preflight.Code)
+	}
+	if preflight.Header().Get("Access-Control-Allow-Origin") != "https://app.example" {
+		t.Fatalf("ACAO = %q", preflight.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if preflight.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("ACAC = %q", preflight.Header().Get("Access-Control-Allow-Credentials"))
+	}
+	if !strings.Contains(preflight.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Fatalf("ACAH = %q", preflight.Header().Get("Access-Control-Allow-Headers"))
+	}
+
+	// Disallowed origin gets no credentials header and 403 on preflight.
+	badOrigin := doRequest(t, h, http.MethodOptions, "/api/chat", nil, map[string]string{
+		"Origin": "https://evil.example",
+	})
+	if badOrigin.Code != http.StatusForbidden {
+		t.Fatalf("disallowed preflight status = %d", badOrigin.Code)
+	}
+	if badOrigin.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("unexpected ACAC for disallowed origin: %q", badOrigin.Header().Get("Access-Control-Allow-Credentials"))
+	}
+
+	// Authenticated chat succeeds.
+	okResp := doRequest(t, h, http.MethodPost, "/api/chat", map[string]any{"message": "hi"}, map[string]string{
+		"Authorization": "Bearer api-secret",
+	})
+	if okResp.Code != http.StatusOK {
+		t.Fatalf("auth chat status = %d body=%s", okResp.Code, okResp.Body.String())
+	}
+}
+
+func TestServerPoolConcurrentSameThreadAndClose(t *testing.T) {
+	sessionFS, err := session.NewFileStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	threadStore := session.NewAgentStore(sessionFS, "/project")
+	srv := New(agentcore.Config{
+		ModelConfig: agentcore.ModelConfig{
+			Model:    "stub",
+			Provider: historyProvider{},
+		},
+		Store: threadStore,
+	})
+	h := srv.Handler()
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/chat", bytes.NewBufferString(fmt.Sprintf(`{"thread_id":"shared","message":"msg-%d"}`, idx)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+		}(i)
+	}
+	wg.Wait()
+	srv.Close()
+}
+
+func TestServerSkillEventsUnsubscribesOnDisconnect(t *testing.T) {
+	srv := New(agentcore.Config{
+		ModelConfig: agentcore.ModelConfig{
+			Model:    "stub",
+			Provider: historyProvider{},
+		},
+	})
+	srv.SetAllowUnauthenticatedSkillAPI(true)
+	defer srv.Close()
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	stream := openSSEStream(t, httpSrv.URL+"/api/skills/events", nil)
+	<-stream.ready
+	_ = nextSSEEvent(t, stream, 2*time.Second)
+	stream.cancel()
+
+	// Emitting many events after disconnect should not panic or leak handlers.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.EmitEvent(agentcore.NewSkillsReloadedEvent(nil, 0, 0, 0, 0, nil, nil, nil, nil, nil))
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func parseSSEEvents(t *testing.T, body string) []sseEventRecord {

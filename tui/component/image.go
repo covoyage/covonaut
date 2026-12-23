@@ -89,6 +89,10 @@ func NewImageFromBytes(data []byte) (*Image, error) {
 	return out, nil
 }
 
+// maxImageFileSize caps image file / data URI payloads to prevent OOM or
+// hanging reads from special files such as /dev/zero or FIFOs.
+const maxImageFileSize = 16 << 20 // 16 MiB
+
 // NewImageFromFile reads and decodes an image from disk.
 func NewImageFromFile(path string) (*Image, error) {
 	f, err := os.Open(path)
@@ -96,9 +100,22 @@ func NewImageFromFile(path string) (*Image, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("tui: image path %q is not a regular file", path)
+	}
+	if info.Size() > maxImageFileSize {
+		return nil, fmt.Errorf("tui: image file %q exceeds %d bytes", path, maxImageFileSize)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxImageFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxImageFileSize {
+		return nil, fmt.Errorf("tui: image file %q exceeds %d bytes", path, maxImageFileSize)
 	}
 	return NewImageFromBytes(data)
 }
@@ -117,12 +134,21 @@ func imageFromDataURI(uri string) (*Image, error) {
 	payload := uri[comma+1:]
 	var data []byte
 	if strings.Contains(meta, ";base64") {
+		if len(payload) > (maxImageFileSize*4)/3+4 {
+			return nil, fmt.Errorf("tui: data URI exceeds %d bytes", maxImageFileSize)
+		}
 		decoded, err := base64.StdEncoding.DecodeString(payload)
 		if err != nil {
 			return nil, fmt.Errorf("tui: data URI base64: %w", err)
 		}
+		if len(decoded) > maxImageFileSize {
+			return nil, fmt.Errorf("tui: data URI exceeds %d bytes", maxImageFileSize)
+		}
 		data = decoded
 	} else {
+		if len(payload) > maxImageFileSize {
+			return nil, fmt.Errorf("tui: data URI exceeds %d bytes", maxImageFileSize)
+		}
 		data = []byte(payload)
 	}
 	return NewImageFromBytes(data)

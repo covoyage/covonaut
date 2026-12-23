@@ -4,12 +4,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxCamofoxJSONBytes       = 10 * 1024 * 1024
+	maxCamofoxScreenshotBytes = 20 * 1024 * 1024
+	maxCamofoxErrorBytes      = 64 * 1024
 )
 
 type CamofoxClient struct {
@@ -47,7 +55,10 @@ func NewCamofoxClient(cfg CamofoxConfig) *CamofoxClient {
 		adoptTab:   cfg.AdoptExistingTab,
 		managed:    cfg.ManagedPersistence,
 		tabs:       make(map[string]*CamofoxTab),
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: util.StripAuthOnCrossHostRedirect,
+		},
 	}
 }
 
@@ -124,13 +135,38 @@ func (c *CamofoxClient) CreateTab(taskID string, url string) (*CamofoxTab, error
 	return tab, nil
 }
 
+func (c *CamofoxClient) getTabID(taskID string) (string, error) {
+	c.mu.RLock()
+	tab, ok := c.tabs[taskID]
+	var tabID string
+	if ok {
+		tabID = tab.TabID
+	}
+	c.mu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("no tab found for task %s", taskID)
+	}
+	return tabID, nil
+}
+
+func (c *CamofoxClient) touchTab(taskID, newURL string) {
+	c.mu.Lock()
+	if tab, ok := c.tabs[taskID]; ok {
+		if newURL != "" {
+			tab.URL = newURL
+		}
+		tab.LastActive = time.Now()
+	}
+	c.mu.Unlock()
+}
+
 func (c *CamofoxClient) adoptExistingTab(taskID string) (*CamofoxTab, error) {
 	userID := c.userID
 	if userID == "" {
 		userID = "agent-" + taskID
 	}
 
-	resp, err := c.doJSON("GET", "/tabs?userId="+userID, nil)
+	resp, err := c.doJSON("GET", "/tabs?userId="+url.QueryEscape(userID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -146,31 +182,30 @@ func (c *CamofoxClient) adoptExistingTab(taskID string) (*CamofoxTab, error) {
 		tabID, _ = firstTab["id"].(string)
 	}
 
-	url, _ := firstTab["url"].(string)
+	tabURL, _ := firstTab["url"].(string)
 
 	return &CamofoxTab{
 		TabID:      tabID,
-		URL:        url,
+		URL:        tabURL,
 		CreatedAt:  time.Now(),
 		LastActive: time.Now(),
 	}, nil
 }
 
-func (c *CamofoxClient) Navigate(taskID string, url string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+func (c *CamofoxClient) Navigate(taskID string, targetURL string) (string, error) {
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
-	_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/navigate", tab.TabID), map[string]any{
-		"url": url,
+	_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/navigate", url.PathEscape(tabID)), map[string]any{
+		"url": targetURL,
 	})
 	if err != nil {
 		return "", fmt.Errorf("navigate failed: %w", err)
 	}
 
-	tab.URL = url
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, targetURL)
 
 	snapshot, err := c.GetSnapshot(taskID, false)
 	if err != nil {
@@ -181,9 +216,9 @@ func (c *CamofoxClient) Navigate(taskID string, url string) (string, error) {
 }
 
 func (c *CamofoxClient) GetSnapshot(taskID string, full bool) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
 	params := ""
@@ -191,7 +226,7 @@ func (c *CamofoxClient) GetSnapshot(taskID string, full bool) (string, error) {
 		params = "?full=true"
 	}
 
-	resp, err := c.doJSON("GET", fmt.Sprintf("/tabs/%s/snapshot%s", tab.TabID, params), nil)
+	resp, err := c.doJSON("GET", fmt.Sprintf("/tabs/%s/snapshot%s", url.PathEscape(tabID), params), nil)
 	if err != nil {
 		return "", fmt.Errorf("snapshot failed: %w", err)
 	}
@@ -201,40 +236,40 @@ func (c *CamofoxClient) GetSnapshot(taskID string, full bool) (string, error) {
 		tree, _ = resp["content"].(string)
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	if len(tree) > 8000 {
-		tree = tree[:8000] + "\n\n[... snapshot truncated to 8000 chars]"
+		tree = truncateUTF8Prefix(tree, 8000) + "\n\n[... snapshot truncated to 8000 chars]"
 	}
 
 	return tree, nil
 }
 
 func (c *CamofoxClient) Click(taskID string, ref string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
-	_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/click", tab.TabID), map[string]any{
+	_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/click", url.PathEscape(tabID)), map[string]any{
 		"ref": ref,
 	})
 	if err != nil {
 		return "", fmt.Errorf("click failed: %w", err)
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return c.GetSnapshot(taskID, false)
 }
 
 func (c *CamofoxClient) Type(taskID string, ref string, text string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
-	_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/type", tab.TabID), map[string]any{
+	_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/type", url.PathEscape(tabID)), map[string]any{
 		"ref":  ref,
 		"text": text,
 	})
@@ -242,19 +277,19 @@ func (c *CamofoxClient) Type(taskID string, ref string, text string) (string, er
 		return "", fmt.Errorf("type failed: %w", err)
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return fmt.Sprintf("Typed \"%s\" into %s", text, ref), nil
 }
 
 func (c *CamofoxClient) Scroll(taskID string, direction string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
 	for i := 0; i < 5; i++ {
-		_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/scroll", tab.TabID), map[string]any{
+		_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/scroll", url.PathEscape(tabID)), map[string]any{
 			"direction": direction,
 		})
 		if err != nil {
@@ -262,52 +297,52 @@ func (c *CamofoxClient) Scroll(taskID string, direction string) (string, error) 
 		}
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return c.GetSnapshot(taskID, false)
 }
 
 func (c *CamofoxClient) Back(taskID string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
-	_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/back", tab.TabID), nil)
+	_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/back", url.PathEscape(tabID)), nil)
 	if err != nil {
 		return "", fmt.Errorf("back failed: %w", err)
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return c.GetSnapshot(taskID, false)
 }
 
 func (c *CamofoxClient) Press(taskID string, key string) (string, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return "", fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return "", err
 	}
 
-	_, err := c.doJSON("POST", fmt.Sprintf("/tabs/%s/press", tab.TabID), map[string]any{
+	_, err = c.doJSON("POST", fmt.Sprintf("/tabs/%s/press", url.PathEscape(tabID)), map[string]any{
 		"key": key,
 	})
 	if err != nil {
 		return "", fmt.Errorf("press failed: %w", err)
 	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return fmt.Sprintf("Pressed key: %s", key), nil
 }
 
 func (c *CamofoxClient) Screenshot(taskID string) ([]byte, error) {
-	tab, ok := c.tabs[taskID]
-	if !ok {
-		return nil, fmt.Errorf("no tab found for task %s", taskID)
+	tabID, err := c.getTabID(taskID)
+	if err != nil {
+		return nil, err
 	}
 
-	resp, err := c.httpClient.Get(fmt.Sprintf("%s/tabs/%s/screenshot", c.baseURL, tab.TabID))
+	resp, err := c.httpClient.Get(fmt.Sprintf("%s/tabs/%s/screenshot", c.baseURL, url.PathEscape(tabID)))
 	if err != nil {
 		return nil, fmt.Errorf("screenshot failed: %w", err)
 	}
@@ -317,50 +352,49 @@ func (c *CamofoxClient) Screenshot(taskID string) ([]byte, error) {
 		return nil, fmt.Errorf("screenshot returned status %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCamofoxScreenshotBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read screenshot: %w", err)
 	}
+	if len(data) > maxCamofoxScreenshotBytes {
+		return nil, fmt.Errorf("screenshot exceeds %s limit", FormatSize(maxCamofoxScreenshotBytes))
+	}
 
-	tab.LastActive = time.Now()
+	c.touchTab(taskID, "")
 
 	return data, nil
 }
 
 func (c *CamofoxClient) CloseTab(taskID string) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	tab, ok := c.tabs[taskID]
+	if ok {
+		delete(c.tabs, taskID)
+	}
+	c.mu.Unlock()
 	if !ok {
 		return nil
 	}
 
-	_, _ = c.doJSON("DELETE", fmt.Sprintf("/tabs/%s", tab.TabID), nil)
-	delete(c.tabs, taskID)
-
+	_, _ = c.doJSON("DELETE", fmt.Sprintf("/tabs/%s", url.PathEscape(tab.TabID)), nil)
 	return nil
 }
 
 func (c *CamofoxClient) CloseSession() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.managed {
-		for taskID := range c.tabs {
-			delete(c.tabs, taskID)
-		}
-		return nil
-	}
-
+	managed := c.managed
 	userID := c.userID
 	if userID == "" {
 		userID = "agent-default"
 	}
-
-	_, _ = c.doJSON("DELETE", fmt.Sprintf("/sessions/%s", userID), nil)
 	c.tabs = make(map[string]*CamofoxTab)
+	c.mu.Unlock()
 
+	if managed {
+		return nil
+	}
+
+	_, _ = c.doJSON("DELETE", fmt.Sprintf("/sessions/%s", url.PathEscape(userID)), nil)
 	return nil
 }
 
@@ -372,7 +406,7 @@ func (c *CamofoxClient) GetVNCURL() string {
 	defer resp.Body.Close()
 
 	var health map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCamofoxErrorBytes)).Decode(&health); err != nil {
 		return ""
 	}
 
@@ -403,12 +437,12 @@ func (c *CamofoxClient) doJSON(method string, path string, body map[string]any) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxCamofoxErrorBytes))
 		return nil, fmt.Errorf("camofox API error %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
 	var result map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCamofoxJSONBytes)).Decode(&result); err != nil {
 		return nil, err
 	}
 

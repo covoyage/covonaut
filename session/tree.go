@@ -51,8 +51,13 @@ func BuildTree(entries []Entry, labels map[string]string) []*TreeNode {
 		})
 	}
 
+	visited := make(map[string]bool, len(nodeMap))
 	var setDepth func(node *TreeNode, depth int64)
 	setDepth = func(node *TreeNode, depth int64) {
+		if visited[node.Entry.ID] {
+			return
+		}
+		visited[node.Entry.ID] = true
 		node.Depth = depth
 		for _, child := range node.Children {
 			setDepth(child, depth+1)
@@ -127,8 +132,13 @@ func (m *Manager) PathTo(entryID string) []Entry {
 	}
 
 	var chain []Entry
+	visited := make(map[string]bool)
 	current := entryID
 	for current != "" {
+		if visited[current] {
+			break
+		}
+		visited[current] = true
 		if e, ok := entryMap[current]; ok {
 			chain = append(chain, e)
 		} else {
@@ -189,14 +199,47 @@ func (m *Manager) Stats() TreeStats {
 		}
 	}
 
+	parentMap := make(map[string]string, len(m.entries))
 	for _, e := range m.entries {
-		if e.ParentID == "" {
-			depthMap[e.ID] = 0
-		} else {
-			depthMap[e.ID] = depthMap[e.ParentID] + 1
+		parentMap[e.ID] = e.ParentID
+	}
+	for _, e := range m.entries {
+		if d, ok := depthMap[e.ID]; ok {
+			if d > stats.MaxDepth {
+				stats.MaxDepth = d
+			}
+			continue
 		}
-		if depthMap[e.ID] > stats.MaxDepth {
-			stats.MaxDepth = depthMap[e.ID]
+		var chain []string
+		visited := make(map[string]bool)
+		cur := e.ID
+		baseDepth := int64(0)
+		cyclic := false
+		for cur != "" {
+			if d, ok := depthMap[cur]; ok {
+				baseDepth = d + 1
+				break
+			}
+			if _, exists := parentMap[cur]; !exists {
+				break
+			}
+			if visited[cur] {
+				cyclic = true
+				break
+			}
+			visited[cur] = true
+			chain = append(chain, cur)
+			cur = parentMap[cur]
+		}
+		if cyclic {
+			continue
+		}
+		for i := len(chain) - 1; i >= 0; i-- {
+			d := baseDepth + int64(len(chain)-1-i)
+			depthMap[chain[i]] = d
+			if d > stats.MaxDepth {
+				stats.MaxDepth = d
+			}
 		}
 	}
 

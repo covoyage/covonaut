@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/covoyage/covonaut/tui/terminal"
 )
@@ -154,13 +155,13 @@ var (
 // Color detection
 // ---------------------------------------------------------------------------
 
-var colorOverride *bool
+var colorOverride atomic.Pointer[bool]
 
-func ForceColor(enabled bool) { colorOverride = &enabled }
+func ForceColor(enabled bool) { colorOverride.Store(&enabled) }
 
 func ColorEnabled() bool {
-	if colorOverride != nil {
-		return *colorOverride
+	if v := colorOverride.Load(); v != nil {
+		return *v
 	}
 	if os.Getenv("NO_COLOR") != "" {
 		return false

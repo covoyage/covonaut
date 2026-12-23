@@ -18,8 +18,13 @@ type mcpClient struct {
 	mu      sync.Mutex
 	pending map[int64]chan<- mcpResponse
 	nextID  int64
-	closeMu sync.Mutex
 	closed  bool
+}
+
+type mcpNotification struct {
+	JSONRPC string      `json:"jsonrpc"`
+	Method  string      `json:"method"`
+	Params  interface{} `json:"params,omitempty"`
 }
 
 type mcpRequest struct {
@@ -43,6 +48,7 @@ type mcpError struct {
 
 func newMCPClient(ctx context.Context, binary string, arg ...string) (*mcpClient, error) {
 	cmd := exec.CommandContext(ctx, binary, arg...)
+	configureProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdin pipe: %w", err)
@@ -83,6 +89,27 @@ func (c *mcpClient) initialize(ctx context.Context) error {
 			"version": "1.0",
 		},
 	})
+	if err != nil {
+		return err
+	}
+	return c.notify("notifications/initialized", nil)
+}
+
+func (c *mcpClient) notify(method string, params interface{}) error {
+	data, err := json.Marshal(mcpNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal notification: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return fmt.Errorf("MCP client is closed")
+	}
+	_, err = fmt.Fprintf(c.stdin, "%s\n", data)
 	return err
 }
 
@@ -128,6 +155,10 @@ func (c *mcpClient) call(ctx context.Context, method string, params interface{})
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("MCP client is closed")
+	}
 	_, err = fmt.Fprintf(c.stdin, "%s\n", data)
 	c.mu.Unlock()
 	if err != nil {
@@ -142,6 +173,9 @@ func (c *mcpClient) call(ctx context.Context, method string, params interface{})
 		}
 	}
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
@@ -153,7 +187,7 @@ func (c *mcpClient) call(ctx context.Context, method string, params interface{})
 		return *resp.Result, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-time.After(timeout):
+	case <-timer.C:
 		return nil, fmt.Errorf("MCP call timeout (%s): %s", timeout, method)
 	}
 }
@@ -180,19 +214,61 @@ func (c *mcpClient) readLoop() {
 			}
 		}
 	}
+
+	errMsg := "MCP server closed connection"
+	if err := c.scanner.Err(); err != nil {
+		errMsg = fmt.Sprintf("MCP read error: %v", err)
+	}
+	c.failAllPending(errMsg)
+}
+
+func (c *mcpClient) failAllPending(msg string) {
+	c.mu.Lock()
+	c.closed = true
+	pending := c.pending
+	c.pending = make(map[int64]chan<- mcpResponse)
+	c.mu.Unlock()
+
+	errResp := mcpResponse{Error: &mcpError{Code: -1, Message: msg}}
+	for _, ch := range pending {
+		select {
+		case ch <- errResp:
+		default:
+		}
+	}
+}
+
+func (c *mcpClient) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *mcpClient) Close() {
-	c.closeMu.Lock()
-	defer c.closeMu.Unlock()
+	c.mu.Lock()
 	if c.closed {
+		c.mu.Unlock()
 		return
 	}
 	c.closed = true
+	stdin := c.stdin
+	cmd := c.cmd
+	pending := c.pending
+	c.pending = make(map[int64]chan<- mcpResponse)
+	c.mu.Unlock()
 
-	c.stdin.Close()
-	if c.cmd != nil && c.cmd.Process != nil {
-		c.cmd.Process.Kill()
-		c.cmd.Wait()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	errResp := mcpResponse{Error: &mcpError{Code: -1, Message: "MCP client closed"}}
+	for _, ch := range pending {
+		select {
+		case ch <- errResp:
+		default:
+		}
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = terminateProcessTree(cmd.Process.Pid)
+		_ = cmd.Wait()
 	}
 }

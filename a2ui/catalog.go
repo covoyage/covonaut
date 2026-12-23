@@ -35,12 +35,18 @@ type ComponentDef struct {
 
 // HasComponent reports whether the catalog defines the given component type.
 func (c *Catalog) HasComponent(typ string) bool {
+	if c == nil {
+		return false
+	}
 	_, ok := c.Components[typ]
 	return ok
 }
 
 // HasFunction reports whether the catalog registers the given function name.
 func (c *Catalog) HasFunction(name string) bool {
+	if c == nil {
+		return false
+	}
 	_, ok := c.Functions[name]
 	return ok
 }

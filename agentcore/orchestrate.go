@@ -9,7 +9,7 @@ import (
 // multiple agents. It is optional; use it when you want explicit routing
 // between steps without sharing a single Agent state.
 type MessageBus struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	subs map[string][]chan Message
 }
 
@@ -21,10 +21,9 @@ func NewMessageBus() *MessageBus {
 // Publish delivers a copy of m to every subscriber of topic (non-blocking
 // per subscriber: drops if channel buffer full).
 func (b *MessageBus) Publish(topic string, m Message) {
-	b.mu.Lock()
-	chs := append([]chan Message(nil), b.subs[topic]...)
-	b.mu.Unlock()
-	for _, ch := range chs {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, ch := range b.subs[topic] {
 		select {
 		case ch <- m:
 		default:
@@ -33,28 +32,31 @@ func (b *MessageBus) Publish(topic string, m Message) {
 }
 
 // Subscribe returns a receive-only channel for topic with buffer cap, and
-// cancel removes the subscription and closes the channel.
+// cancel removes the subscription and closes the channel. Cancel is idempotent.
 func (b *MessageBus) Subscribe(topic string, cap int) (recv <-chan Message, cancel func()) {
 	ch := make(chan Message, cap)
 	b.mu.Lock()
 	b.subs[topic] = append(b.subs[topic], ch)
 	b.mu.Unlock()
+	var once sync.Once
 	cancel = func() {
-		b.mu.Lock()
-		sl := b.subs[topic]
-		out := sl[:0]
-		for _, c := range sl {
-			if c != ch {
-				out = append(out, c)
+		once.Do(func() {
+			b.mu.Lock()
+			sl := b.subs[topic]
+			out := sl[:0]
+			for _, c := range sl {
+				if c != ch {
+					out = append(out, c)
+				}
 			}
-		}
-		if len(out) == 0 {
-			delete(b.subs, topic)
-		} else {
-			b.subs[topic] = out
-		}
-		b.mu.Unlock()
-		close(ch)
+			if len(out) == 0 {
+				delete(b.subs, topic)
+			} else {
+				b.subs[topic] = out
+			}
+			close(ch)
+			b.mu.Unlock()
+		})
 	}
 	return ch, cancel
 }

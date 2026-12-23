@@ -49,6 +49,12 @@ func (p *Pipeline) Run(ctx context.Context, input string) (string, error) {
 	defer workflowSpan.End()
 	current := input
 	for i, step := range p.Steps {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if step == nil {
+			return "", agentcore.NewNodeError("step is nil", nil, "pipeline", fmt.Sprintf("pipeline[%d]", i))
+		}
 		stepName := fmt.Sprintf("pipeline[%d]", i)
 		stepCtx, span, _ := agentcore.StartComponentRun(ctx, p.Tracer, "workflow_step", stepName)
 		output, err := step.Run(stepCtx, current)
@@ -74,6 +80,14 @@ type Parallel struct {
 func (p *Parallel) Run(ctx context.Context, input string) (string, error) {
 	ctx, workflowSpan, _ := agentcore.StartComponentRun(ctx, p.Tracer, "workflow", "parallel")
 	defer workflowSpan.End()
+	for i, step := range p.Steps {
+		if step == nil {
+			return "", agentcore.NewNodeError("step is nil", nil, "parallel", fmt.Sprintf("parallel[%d]", i))
+		}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make([]string, len(p.Steps))
 	errs := make([]error, len(p.Steps))
 	var wg sync.WaitGroup
@@ -83,11 +97,12 @@ func (p *Parallel) Run(ctx context.Context, input string) (string, error) {
 		go func(idx int, s Step) {
 			defer wg.Done()
 			stepName := fmt.Sprintf("parallel[%d]", idx)
-			stepCtx, span, _ := agentcore.StartComponentRun(ctx, p.Tracer, "workflow_step", stepName)
+			stepCtx, span, _ := agentcore.StartComponentRun(runCtx, p.Tracer, "workflow_step", stepName)
 			defer span.End()
 			out, err := s.Run(stepCtx, input)
 			if err != nil {
 				span.RecordError(err)
+				cancel()
 			}
 			results[idx] = out
 			errs[idx] = err
@@ -118,9 +133,12 @@ type Router struct {
 func (r *Router) Run(ctx context.Context, input string) (string, error) {
 	ctx, workflowSpan, _ := agentcore.StartComponentRun(ctx, r.Tracer, "workflow", "router")
 	defer workflowSpan.End()
+	if r.Route == nil {
+		return "", agentcore.NewNodeError("route function is nil", nil, "router")
+	}
 	key := r.Route(ctx, input)
 	step, ok := r.Steps[key]
-	if !ok {
+	if !ok || step == nil {
 		return "", agentcore.NewNodeError("no step found", nil, "router", key)
 	}
 	stepCtx, span, _ := agentcore.StartComponentRun(ctx, r.Tracer, "workflow_step", "router:"+key)

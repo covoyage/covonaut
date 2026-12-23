@@ -448,17 +448,24 @@ func handleKill(cfg *ProcessToolConfig, input ProcessToolInput) (any, error) {
 	if !ok {
 		return resultErrf("process not found: %s", input.ProcessID)
 	}
-	if err := cfg.Operations.Kill(entry.PID); err != nil {
+	entry.mu.Lock()
+	status := entry.Status
+	pid := entry.PID
+	entry.mu.Unlock()
+	if status != "running" {
+		return resultErrf("process %s is not running (status=%s)", input.ProcessID, status)
+	}
+	if err := cfg.Operations.Kill(pid); err != nil {
 		return resultErrf("failed to kill process %s: %w", input.ProcessID, err)
 	}
 	entry.mu.Lock()
 	entry.Status = "killed"
 	entry.ExitCode = -1
 	entry.mu.Unlock()
-	return result(fmt.Sprintf("Killed process %s (PID %d)", input.ProcessID, entry.PID), ProcessToolDetails{
+	return result(fmt.Sprintf("Killed process %s (PID %d)", input.ProcessID, pid), ProcessToolDetails{
 		ProcessID: input.ProcessID,
 		Status:    "killed",
-		PID:       entry.PID,
+		PID:       pid,
 		ExitCode:  -1,
 	})
 }

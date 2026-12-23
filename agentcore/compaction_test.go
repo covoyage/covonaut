@@ -274,4 +274,3 @@ func TestRunCompactionRetriesOnLengthTruncatedEmptySummary(t *testing.T) {
 		t.Fatalf("expected 2 calls for truncated-empty retry, got %d", len(prov.calls))
 	}
 }
-

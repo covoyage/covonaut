@@ -157,7 +157,7 @@ func EstimateMessageTokens(msg Message) int64 {
 	if msg.Content != "" {
 		textBytes = int64(len(msg.Content))
 	}
-	textBlocksMirrorContent := textBlockContent(msg.Blocks) == msg.Content
+	textBlocksMirrorContent := mirrorsTextBlocks(msg)
 	for _, bl := range msg.Blocks {
 		switch bl.Kind {
 		case BlockKindText:

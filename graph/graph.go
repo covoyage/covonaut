@@ -38,6 +38,9 @@ func NewGraph() *Graph {
 }
 
 func (g *Graph) AddNode(name string, step Step) error {
+	if step == nil {
+		return fmt.Errorf("graph: node %q step is nil", name)
+	}
 	if g.nodeExists(name) {
 		return fmt.Errorf("graph: duplicate node %q", name)
 	}
@@ -49,6 +52,9 @@ func (g *Graph) AddNode(name string, step Step) error {
 // and produces output as a stream. The graph engine uses StreamStep semantics
 // when executing in streaming mode (Runner.RunStream).
 func (g *Graph) AddStreamNode(name string, step agentcore.StreamStep) error {
+	if step == nil {
+		return fmt.Errorf("graph: stream node %q step is nil", name)
+	}
 	if g.nodeExists(name) {
 		return fmt.Errorf("graph: duplicate node %q", name)
 	}
@@ -174,8 +180,30 @@ func (g *Graph) Compile(opts CompileOptions) (*CompiledGraph, error) {
 		streamNodes[name] = s
 	}
 
+	snapshot := &Graph{
+		nodes:            make(map[string]Step, len(g.nodes)),
+		streamNodes:      make(map[string]agentcore.StreamStep, len(g.streamNodes)),
+		edges:            make(map[string][]string, len(g.edges)),
+		conditionalEdges: make(map[string]conditionalEdge, len(g.conditionalEdges)),
+	}
+	for name, s := range g.nodes {
+		snapshot.nodes[name] = s
+	}
+	for name, s := range g.streamNodes {
+		snapshot.streamNodes[name] = s
+	}
+	for from, tos := range g.edges {
+		snapshot.edges[from] = append([]string(nil), tos...)
+	}
+	for from, ce := range g.conditionalEdges {
+		snapshot.conditionalEdges[from] = conditionalEdge{
+			route:   ce.route,
+			targets: append([]string(nil), ce.targets...),
+		}
+	}
+
 	return &CompiledGraph{
-		graph:       g,
+		graph:       snapshot,
 		Entry:       opts.EntryNode,
 		Sorted:      sorted,
 		MaxSteps:    maxSteps,
@@ -229,37 +257,44 @@ func (cg *CompiledGraph) Run(ctx context.Context, input string) (string, error) 
 		}
 	}
 	outputs := make(map[string]string)
-	outputs[cg.Entry] = ""
+	completed := make(map[string]bool)
+	reachable := map[string]bool{cg.Entry: true}
+	activatedEdges := make(map[string]map[string]bool)
 
 	var steps int64
 	for _, layer := range cg.Sorted {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		var layerNodes []string
 		for _, name := range layer {
-			if _, reachable := outputs[name]; reachable || name == cg.Entry {
+			if reachable[name] {
 				layerNodes = append(layerNodes, name)
 			}
 		}
 		if len(layerNodes) == 0 {
 			continue
 		}
+		sort.Strings(layerNodes)
 
-		results := make(map[string]string)
-		errs := make(map[string]error)
+		if steps+int64(len(layerNodes)) > cg.MaxSteps {
+			return "", agentcore.WrapNodeError(agentcore.ErrExceedMaxSteps, "graph")
+		}
+
+		layerCtx, cancel := context.WithCancel(ctx)
+		results := make(map[string]string, len(layerNodes))
+		errs := make(map[string]error, len(layerNodes))
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 
 		for _, name := range layerNodes {
 			steps++
-			if steps > cg.MaxSteps {
-				return "", agentcore.WrapNodeError(agentcore.ErrExceedMaxSteps, "graph")
-			}
-
 			nodeInput := input
 			if preds, ok := cg.RevEdges[name]; ok && len(preds) > 0 {
 				var parts []string
 				for _, p := range preds {
-					if out, exists := outputs[p]; exists {
-						parts = append(parts, out)
+					if completed[p] && activatedEdges[p][name] {
+						parts = append(parts, outputs[p])
 					}
 				}
 				if len(parts) == 1 {
@@ -272,12 +307,13 @@ func (cg *CompiledGraph) Run(ctx context.Context, input string) (string, error) 
 			wg.Add(1)
 			go func(nodeName, nodeIn string) {
 				defer wg.Done()
-				nodeCtx, span, _ := agentcore.StartComponentRun(ctx, cg.Tracer, "graph_node", nodeName)
-				defer span.End()
+				nodeCtx, nodeSpan, _ := agentcore.StartComponentRun(layerCtx, cg.Tracer, "graph_node", nodeName)
+				defer nodeSpan.End()
 				step := cg.getNode(nodeName)
 				out, err := step.Run(nodeCtx, nodeIn)
 				if err != nil {
-					span.RecordError(err)
+					nodeSpan.RecordError(err)
+					cancel()
 				}
 				mu.Lock()
 				results[nodeName] = out
@@ -287,15 +323,18 @@ func (cg *CompiledGraph) Run(ctx context.Context, input string) (string, error) 
 		}
 
 		wg.Wait()
+		cancel()
 
-		for name, err := range errs {
-			if err != nil {
+		for _, name := range layerNodes {
+			if err := errs[name]; err != nil {
 				return "", agentcore.WrapNodeError(err, "graph:"+name)
 			}
 		}
-		for name, out := range results {
+		for _, name := range layerNodes {
+			out := results[name]
 			outputs[name] = out
-			if err := cg.graph.activateSuccessors(ctx, name, out, outputs); err != nil {
+			completed[name] = true
+			if err := cg.graph.activateSuccessors(ctx, name, out, reachable, activatedEdges); err != nil {
 				return "", err
 			}
 		}
@@ -304,21 +343,29 @@ func (cg *CompiledGraph) Run(ctx context.Context, input string) (string, error) 
 	return FindTerminalOutput(allNodes(cg.graph.nodes, cg.StreamNodes), cg.graph.edges, outputs), nil
 }
 
-func (g *Graph) activateSuccessors(ctx context.Context, name, output string, outputs map[string]string) error {
+func (g *Graph) activateSuccessors(ctx context.Context, name, output string, reachable map[string]bool, activatedEdges map[string]map[string]bool) error {
 	if conditional, ok := g.conditionalEdges[name]; ok {
 		target := conditional.route(ctx, output)
 		for _, candidate := range conditional.targets {
 			if candidate == target {
-				outputs[target] = ""
+				markActivatedEdge(reachable, activatedEdges, name, target)
 				return nil
 			}
 		}
 		return agentcore.NewNodeError("conditional edge: no matching target", nil, "conditional", name, target)
 	}
 	for _, target := range g.edges[name] {
-		outputs[target] = ""
+		markActivatedEdge(reachable, activatedEdges, name, target)
 	}
 	return nil
+}
+
+func markActivatedEdge(reachable map[string]bool, activatedEdges map[string]map[string]bool, from, to string) {
+	reachable[to] = true
+	if activatedEdges[from] == nil {
+		activatedEdges[from] = make(map[string]bool)
+	}
+	activatedEdges[from][to] = true
 }
 
 var _ Step = (*CompiledGraph)(nil)

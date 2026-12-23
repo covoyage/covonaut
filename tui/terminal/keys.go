@@ -265,42 +265,44 @@ func decodeCSI(seq, params string, final byte) Key {
 	switch final {
 	case 'A', 'B', 'C', 'D', 'H', 'F':
 		mods := ModNone
+		evt := KeyPress
 		if strings.Contains(params, ";") {
 			_, modCode := splitTwo(params, ";")
-			mods = decodeCSIMods(modCode)
+			mods, evt = decodeCSIModAndEvent(modCode)
 		}
 		name := map[byte]string{
 			'A': "up", 'B': "down", 'C': "right", 'D': "left",
 			'H': "home", 'F': "end",
 		}[final]
-		return Key{Name: name, Mods: mods, Raw: seq}
+		return Key{Name: name, Mods: mods, Event: evt, Raw: seq}
 
 	case '~':
 		head, modCode := splitTwo(params, ";")
+		mods, evt := decodeCSIModAndEvent(modCode)
 		switch head {
 		case "2":
-			return Key{Name: "insert", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "insert", Mods: mods, Event: evt, Raw: seq}
 		case "3":
-			return Key{Name: "delete", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "delete", Mods: mods, Event: evt, Raw: seq}
 		case "5":
-			return Key{Name: "pageUp", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "pageUp", Mods: mods, Event: evt, Raw: seq}
 		case "6":
-			return Key{Name: "pageDown", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "pageDown", Mods: mods, Event: evt, Raw: seq}
 		case "7":
-			return Key{Name: "home", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "home", Mods: mods, Event: evt, Raw: seq}
 		case "8":
-			return Key{Name: "end", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "end", Mods: mods, Event: evt, Raw: seq}
 		case "11", "12", "13", "14":
 			fn := map[string]string{"11": "f1", "12": "f2", "13": "f3", "14": "f4"}[head]
-			return Key{Name: fn, Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: fn, Mods: mods, Event: evt, Raw: seq}
 		case "15":
-			return Key{Name: "f5", Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: "f5", Mods: mods, Event: evt, Raw: seq}
 		case "17", "18", "19", "20", "21":
 			fn := map[string]string{"17": "f6", "18": "f7", "19": "f8", "20": "f9", "21": "f10"}[head]
-			return Key{Name: fn, Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: fn, Mods: mods, Event: evt, Raw: seq}
 		case "23", "24":
 			fn := map[string]string{"23": "f11", "24": "f12"}[head]
-			return Key{Name: fn, Mods: decodeCSIMods(modCode), Raw: seq}
+			return Key{Name: fn, Mods: mods, Event: evt, Raw: seq}
 		case "200":
 			return Key{Name: "pasteStart", Raw: seq}
 		case "201":
@@ -314,12 +316,27 @@ func decodeCSI(seq, params string, final byte) Key {
 	return Key{Raw: seq}
 }
 
-// decodeKittyU parses CSI unicode-codepoint ; mods [; event] ; ... u
+func decodeCSIModAndEvent(s string) (Modifier, KeyEventType) {
+	modStr, evtStr := splitTwo(s, ":")
+	evt := KeyPress
+	switch parseUint(evtStr) {
+	case 2:
+		evt = KeyRepeat
+	case 3:
+		evt = KeyRelease
+	}
+	return decodeCSIMods(modStr), evt
+}
+
+// decodeKittyU parses CSI unicode-codepoint ; mods[:event] [; event] ; ... u
 func decodeKittyU(seq, params string) Key {
 	codeStr, rest := splitTwo(params, ";")
-	modStr, eventRest := splitTwo(rest, ";")
+	modField, eventRest := splitTwo(rest, ";")
+	modStr, evtFromColon := splitTwo(modField, ":")
 	var evtStr string
-	if strings.Contains(eventRest, ";") {
+	if evtFromColon != "" {
+		evtStr = evtFromColon
+	} else if strings.Contains(eventRest, ";") {
 		evtStr, _ = splitTwo(eventRest, ";")
 	} else {
 		evtStr = eventRest
@@ -463,7 +480,7 @@ func keysEqual(got Key, want parsedKeyID) bool {
 	// the binding does not require Shift. Chords like ctrl+shift+z and
 	// ctrl+shift+p must remain distinct from ctrl+z and ctrl+p.
 	const chordMods = ModCtrl | ModAlt | ModSuper | ModMeta
-	if len(got.Name) == 1 && gotMods&chordMods == 0 && wantMods&(chordMods|ModShift) == 0 {
+	if utf8.RuneCountInString(got.Name) == 1 && gotMods&chordMods == 0 && wantMods&(chordMods|ModShift) == 0 {
 		gotMods &^= ModShift
 	}
 	return gotMods == wantMods

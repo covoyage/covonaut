@@ -130,6 +130,11 @@ func (s *taskSubscriber) send(event *TaskUpdateEvent) bool {
 	default:
 	}
 	s.mu.Lock()
+	if len(s.queue) >= 1024 {
+		// Bound per-subscriber memory; drop the oldest pending update so slow
+		// consumers cannot exhaust server memory.
+		s.queue = s.queue[1:]
+	}
 	s.queue = append(s.queue, event)
 	s.mu.Unlock()
 	select {
@@ -176,6 +181,7 @@ type Server struct {
 	cors    CORSConfig
 	auth    AuthConfig
 	srv     *http.Server
+	srvMu   sync.Mutex
 	logger  *slog.Logger
 
 	taskTTL       time.Duration
@@ -504,7 +510,7 @@ func (s *Server) withA2AVersion(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		version := r.Header.Get("A2A-Version")
 		if version == "" || version == "0.3" || version == a2aProtocolVersion {
-			if version == a2aProtocolVersion && r.URL.Path == "/" {
+			if version == a2aProtocolVersion {
 				requested := make(map[string]struct{})
 				for _, uri := range strings.Split(r.Header.Get("A2A-Extensions"), ",") {
 					if uri = strings.TrimSpace(uri); uri != "" {
@@ -513,7 +519,11 @@ func (s *Server) withA2AVersion(next http.Handler) http.Handler {
 				}
 				for _, extension := range s.v1Extensions {
 					if _, ok := requested[extension.URI]; extension.Required && !ok {
-						writeJSONRPCError(w, nil, A2AErrorExtensionSupportRequired, fmt.Sprintf("required extension %q was not requested", extension.URI))
+						if strings.HasPrefix(r.URL.Path, "/rest/") {
+							writeRESTError(w, http.StatusBadRequest, "required extension %q was not requested", extension.URI)
+						} else {
+							writeJSONRPCError(w, nil, A2AErrorExtensionSupportRequired, fmt.Sprintf("required extension %q was not requested", extension.URI))
+						}
 						return
 					}
 				}
@@ -527,8 +537,11 @@ func (s *Server) withA2AVersion(next http.Handler) http.Handler {
 
 // ListenAndServe starts the HTTP server.
 func (s *Server) ListenAndServe(addr string) error {
-	s.srv = s.newHTTPServer(addr)
-	return s.srv.ListenAndServe()
+	srv := s.newHTTPServer(addr)
+	s.srvMu.Lock()
+	s.srv = srv
+	s.srvMu.Unlock()
+	return srv.ListenAndServe()
 }
 
 func (s *Server) newHTTPServer(addr string) *http.Server {
@@ -544,6 +557,15 @@ func (s *Server) newHTTPServer(addr string) *http.Server {
 
 // Shutdown gracefully shuts down the server and closes all subscriptions.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.srvMu.Lock()
+	srv := s.srv
+	s.srvMu.Unlock()
+
+	var shutdownErr error
+	if srv != nil {
+		shutdownErr = srv.Shutdown(ctx)
+	}
+
 	s.bgCancelOnce.Do(s.bgCancel)
 	backgroundDone := make(chan struct{})
 	go func() {
@@ -553,7 +575,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	select {
 	case <-backgroundDone:
 	case <-ctx.Done():
-		return ctx.Err()
+		if shutdownErr == nil {
+			shutdownErr = ctx.Err()
+		}
 	}
 
 	s.cleanupOnce.Do(func() {
@@ -561,11 +585,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			s.cleanupTicker.Stop()
 			close(s.cleanupStop)
 		}
-
 		if s.rateLimiter != nil {
 			s.rateLimiter.Stop()
 		}
-
 		s.taskStatesMu.Lock()
 		for id, ts := range s.taskStates {
 			ts.mu.Lock()
@@ -579,10 +601,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.taskStatesMu.Unlock()
 	})
 
-	if s.srv == nil {
-		return nil
-	}
-	return s.srv.Shutdown(ctx)
+	return shutdownErr
 }
 
 // ---------------------------------------------------------------------------
@@ -660,6 +679,10 @@ func (s *Server) handleJSONRPC(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBatchJSONRPC(w http.ResponseWriter, r *http.Request, reqs []JSONRPCRequest) {
 	if len(reqs) == 0 {
 		writeJSONRPCError(w, nil, JSONRPCInvalidRequest, "empty batch")
+		return
+	}
+	if len(reqs) > 100 {
+		writeJSONRPCError(w, nil, JSONRPCInvalidRequest, "batch size exceeds maximum of 100")
 		return
 	}
 
@@ -1046,6 +1069,11 @@ func (s *Server) handleResubscribe(ctx context.Context, w http.ResponseWriter, r
 
 	ts := s.getTaskState(params.ID)
 
+	// Subscribe before snapshotting/replaying so updates emitted during replay
+	// are not lost. Duplicates are skipped by sequence number below.
+	subscriber := s.subscribeToTask(params.ID)
+	defer s.unsubscribeFromTask(params.ID, subscriber)
+
 	afterSeq := lastEventIDFromCtx(ctx)
 
 	ts.mu.RLock()
@@ -1062,19 +1090,20 @@ func (s *Server) handleResubscribe(ctx context.Context, w http.ResponseWriter, r
 	}
 	ts.mu.RUnlock()
 
+	lastSeq := afterSeq
 	for _, entry := range replay {
 		evCopy := *entry.event
 		evCopy.ID = req.ID
 		if !s.writeSSEEvent(w, flusher, &evCopy, entry.seq) {
 			return
 		}
+		if entry.seq > lastSeq {
+			lastSeq = entry.seq
+		}
 		if evCopy.Final {
 			return
 		}
 	}
-
-	subscriber := s.subscribeToTask(params.ID)
-	defer s.unsubscribeFromTask(params.ID, subscriber)
 
 	heartbeat := time.NewTicker(30 * time.Second)
 	defer heartbeat.Stop()
@@ -1090,6 +1119,12 @@ func (s *Server) handleResubscribe(ctx context.Context, w http.ResponseWriter, r
 		case <-subscriber.done:
 			return
 		case ev := <-subscriber.events:
+			if ev.sequence != 0 && ev.sequence <= lastSeq {
+				continue
+			}
+			if ev.sequence > lastSeq {
+				lastSeq = ev.sequence
+			}
 			ev.ID = req.ID
 			if !s.writeSSEEvent(w, flusher, ev, ev.sequence) {
 				return
@@ -1173,6 +1208,10 @@ func (s *Server) recordTask(task *Task) {
 			ots := s.taskStates[oldest]
 			ots.mu.Lock()
 			removed := len(ots.history)
+			for _, subscriber := range ots.subs {
+				subscriber.close()
+			}
+			ots.subs = nil
 			ots.mu.Unlock()
 			s.totalHistSize.Add(-int64(removed))
 			delete(s.taskStates, oldest)
@@ -1236,7 +1275,10 @@ func (s *Server) PublishTaskUpdate(taskID string, ev *TaskUpdateEvent) {
 		evCopy := *ev
 		subscriber.send(&evCopy)
 	}
-	s.notifyV1PushConfigs(taskID, streamResponseFromLegacy(taskID, taskContextID(ev), ev))
+	// Deliver v1 push webhooks asynchronously so slow webhook receivers do not
+	// block the agent's streaming event loop.
+	payload := streamResponseFromLegacy(taskID, taskContextID(ev), ev)
+	go s.notifyV1PushConfigs(taskID, payload)
 }
 
 func taskContextID(ev *TaskUpdateEvent) string {
@@ -1427,7 +1469,7 @@ func NewDefaultAgentHandler(card AgentCard, agent *agentcore.Agent, cfg agentcor
 		maxTasks:    defaultMaxTasks,
 		pushCfg:     make(map[string]*PushNotificationConfig),
 		notifier:    NewPushNotifier(),
-		execSem:     make(chan struct{}, 10),
+		execSem:     make(chan struct{}, 1),
 		cancelFuncs: make(map[string]context.CancelFunc),
 	}
 }
@@ -1504,19 +1546,26 @@ func (h *DefaultAgentHandler) SetInputRequiredPredicate(fn func(output string) b
 func (h *DefaultAgentHandler) Card() AgentCard { return h.card }
 
 func (h *DefaultAgentHandler) SendTask(ctx context.Context, req SendTaskRequest) (*Task, error) {
-	h.tasksMu.RLock()
+	h.tasksMu.Lock()
 	existingTask, exists := h.tasks[req.ID]
-	h.tasksMu.RUnlock()
-
 	if exists {
 		if isTerminalState(existingTask.State) {
-			return nil, fmt.Errorf("task %q is already in terminal state %q", req.ID, existingTask.State)
+			state := existingTask.State
+			h.tasksMu.Unlock()
+			return nil, fmt.Errorf("task %q is already in terminal state %q", req.ID, state)
 		}
 		if existingTask.State != TaskStateInputRequired && existingTask.State != TaskStateSubmitted {
-			return nil, fmt.Errorf("task %q is in state %q, cannot append message", req.ID, existingTask.State)
+			state := existingTask.State
+			h.tasksMu.Unlock()
+			return nil, fmt.Errorf("task %q is in state %q, cannot append message", req.ID, state)
 		}
+		// Reserve the task atomically so concurrent SendTask calls cannot run
+		// the same task twice.
+		existingTask.State = TaskStateWorking
+		h.tasksMu.Unlock()
 		return h.continueTask(ctx, existingTask, req)
 	}
+	h.tasksMu.Unlock()
 
 	return h.newTask(ctx, req)
 }
@@ -1616,20 +1665,23 @@ func (h *DefaultAgentHandler) runAgent(ctx context.Context, task *Task, input st
 	}
 
 	h.tasksMu.Lock()
-	defer h.tasksMu.Unlock()
-
 	if err != nil {
+		// Preserve TaskStateCanceled when cancellation was requested; do not
+		// overwrite it with TaskStateFailed.
+		if task.State == TaskStateCanceled || errors.Is(err, context.Canceled) && task.State == TaskStateCanceled {
+			h.tasksMu.Unlock()
+			return cloneTask(task), nil
+		}
+		if errors.Is(err, context.Canceled) && task.State == TaskStateCanceled {
+			h.tasksMu.Unlock()
+			return cloneTask(task), nil
+		}
 		task.State = TaskStateFailed
 		task.History = append(task.History, TaskStatus{
 			State:     TaskStateFailed,
 			Timestamp: time.Now(),
 		})
-		h.evictOldTasksLocked()
-		h.notify(task)
-		return task, nil
-	}
-
-	if h.inputRequired != nil && h.inputRequired(output) {
+	} else if h.inputRequired != nil && h.inputRequired(output) {
 		task.State = TaskStateInputRequired
 		task.Messages = append(task.Messages, Message{
 			Role:  string(RoleAgent),
@@ -1639,27 +1691,26 @@ func (h *DefaultAgentHandler) runAgent(ctx context.Context, task *Task, input st
 			State:     TaskStateInputRequired,
 			Timestamp: time.Now(),
 		})
-		h.notify(task)
-		return task, nil
+	} else {
+		task.State = TaskStateCompleted
+		task.Messages = append(task.Messages, Message{
+			Role:  string(RoleAgent),
+			Parts: []Part{NewTextPart(output)},
+		})
+		task.Artifacts = append(task.Artifacts, Artifact{
+			Name:  "output",
+			Parts: []Part{NewTextPart(output)},
+		})
+		task.History = append(task.History, TaskStatus{
+			State:     TaskStateCompleted,
+			Timestamp: time.Now(),
+		})
 	}
-
-	task.State = TaskStateCompleted
-	task.Messages = append(task.Messages, Message{
-		Role:  string(RoleAgent),
-		Parts: []Part{NewTextPart(output)},
-	})
-	task.Artifacts = append(task.Artifacts, Artifact{
-		Name:  "output",
-		Parts: []Part{NewTextPart(output)},
-	})
-	task.History = append(task.History, TaskStatus{
-		State:     TaskStateCompleted,
-		Timestamp: time.Now(),
-	})
-
 	h.evictOldTasksLocked()
-	h.notify(task)
-	return task, nil
+	snapshot := cloneTask(task)
+	h.tasksMu.Unlock()
+	h.notify(snapshot)
+	return snapshot, nil
 }
 
 func (h *DefaultAgentHandler) publish(taskID string, ev *TaskUpdateEvent) {
@@ -1756,26 +1807,30 @@ func (h *DefaultAgentHandler) GetTask(ctx context.Context, req GetTaskRequest) (
 		return nil, fmt.Errorf("task %q not found", req.ID)
 	}
 
-	t := *task
+	t := cloneTask(task)
 	if req.HistoryLength > 0 && len(t.History) > req.HistoryLength {
 		offset := len(t.History) - req.HistoryLength
 		t.History = t.History[offset:]
 	}
-	return &t, nil
+	t.Messages = append([]Message(nil), t.Messages...)
+	t.Artifacts = append([]Artifact(nil), t.Artifacts...)
+	return t, nil
 }
 
 // CancelTask implements AgentHandler.
 func (h *DefaultAgentHandler) CancelTask(ctx context.Context, req CancelTaskRequest) (*Task, error) {
 	h.tasksMu.Lock()
-	defer h.tasksMu.Unlock()
 
 	task, ok := h.tasks[req.ID]
 	if !ok {
+		h.tasksMu.Unlock()
 		return nil, fmt.Errorf("task %q not found", req.ID)
 	}
 
 	if isTerminalState(task.State) {
-		return nil, fmt.Errorf("task %q is already in terminal state %q", req.ID, task.State)
+		state := task.State
+		h.tasksMu.Unlock()
+		return nil, fmt.Errorf("task %q is already in terminal state %q", req.ID, state)
 	}
 
 	h.cancelMu.Lock()
@@ -1792,8 +1847,10 @@ func (h *DefaultAgentHandler) CancelTask(ctx context.Context, req CancelTaskRequ
 	})
 
 	h.evictOldTasksLocked()
-	h.notify(task)
-	return task, nil
+	snapshot := cloneTask(task)
+	h.tasksMu.Unlock()
+	h.notify(snapshot)
+	return snapshot, nil
 }
 
 func (h *DefaultAgentHandler) QueryTasks(ctx context.Context, req QueryTasksRequest) (*QueryTasksResult, error) {
@@ -1808,8 +1865,7 @@ func (h *DefaultAgentHandler) QueryTasks(ctx context.Context, req QueryTasksRequ
 		if req.State != "" && task.State != req.State {
 			continue
 		}
-		t := *task
-		result = append(result, &t)
+		result = append(result, cloneTask(task))
 	}
 
 	slices.SortFunc(result, func(a, b *Task) int {
@@ -1978,6 +2034,9 @@ func (n *PushNotifier) Notify(ctx context.Context, cfg *PushNotificationConfig, 
 			req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		}
 		for k, v := range cfg.Headers {
+			if isForbiddenPushHeader(k) {
+				continue
+			}
 			req.Header.Set(k, v)
 		}
 
@@ -2005,6 +2064,14 @@ func (n *PushNotifier) Notify(ctx context.Context, cfg *PushNotificationConfig, 
 }
 
 // NotifyV1 sends a standards-based A2A 1.0 StreamResponse webhook payload.
+func isForbiddenPushHeader(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "host", "content-length", "transfer-encoding", "connection", "upgrade", "te":
+		return true
+	}
+	return false
+}
+
 func (n *PushNotifier) NotifyV1(ctx context.Context, cfg *V1TaskPushNotificationConfig, payload V1StreamResponse) error {
 	headers := make(http.Header)
 	if cfg.Authentication != nil && cfg.Authentication.Scheme != "" && cfg.Authentication.Credentials != "" {
@@ -2039,7 +2106,15 @@ func (n *PushNotifier) notifyJSON(ctx context.Context, targetURL, contentType st
 		if err != nil {
 			return fmt.Errorf("create push request: %w", err)
 		}
-		req.Header = headers.Clone()
+		req.Header = http.Header{}
+		for k, vals := range headers {
+			if isForbiddenPushHeader(k) {
+				continue
+			}
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
 		req.Header.Set("Content-Type", contentType)
 		resp, err := n.client.Do(req)
 		if err != nil {
@@ -2094,9 +2169,11 @@ func validateWebhookURL(rawURL string) error {
 
 var privateRanges = func() []*net.IPNet {
 	cidrs := []string{
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-		"127.0.0.0/8", "169.254.0.0/16",
-		"::1/128", "fc00::/7", "fe80::/10",
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+		"192.168.0.0/16", "198.18.0.0/15", "240.0.0.0/4",
+		"::/128", "::1/128", "fc00::/7", "fe80::/10",
+		"64:ff9b::/96",
 	}
 	out := make([]*net.IPNet, 0, len(cidrs))
 	for _, s := range cidrs {

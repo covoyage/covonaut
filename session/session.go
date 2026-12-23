@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -185,11 +186,19 @@ func (m *Manager) Append(_ context.Context, entry Entry) error {
 
 	m.entries = append(m.entries, entry)
 	m.index[entry.ID] = &m.entries[len(m.entries)-1]
+	prevLeaf := m.leafID
 	m.leafID = entry.ID
 
+	var labelChanged bool
+	var prevLabelTarget string
+	var prevLabelVal string
+	var hadPrevLabel bool
 	if entry.Type == EntryLabel {
 		var ld LabelData
 		if err := json.Unmarshal(entry.Data, &ld); err == nil {
+			labelChanged = true
+			prevLabelTarget = ld.TargetID
+			prevLabelVal, hadPrevLabel = m.labelsById[ld.TargetID]
 			if ld.Label == "" {
 				delete(m.labelsById, ld.TargetID)
 			} else {
@@ -199,6 +208,16 @@ func (m *Manager) Append(_ context.Context, entry Entry) error {
 	}
 
 	if err := m.persistEntry(entry); err != nil {
+		m.entries = m.entries[:len(m.entries)-1]
+		delete(m.index, entry.ID)
+		m.leafID = prevLeaf
+		if labelChanged {
+			if hadPrevLabel {
+				m.labelsById[prevLabelTarget] = prevLabelVal
+			} else {
+				delete(m.labelsById, prevLabelTarget)
+			}
+		}
 		return err
 	}
 	return nil
@@ -271,60 +290,85 @@ func (m *Manager) GetLabel(entryID string) string {
 // MessagesOnPath extracts Messages along the root→leaf path.
 func (m *Manager) MessagesOnPath() []agentcore.Message {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	path := m.pathToLeaf()
-	var msgs []agentcore.Message
+	m.mu.RUnlock()
+
+	items := extractThreadMessages(path)
+	if len(items) == 0 {
+		return nil
+	}
+	msgs := make([]agentcore.Message, len(items))
+	for i, item := range items {
+		msgs[i] = item.Message
+	}
+	return msgs
+}
+
+func extractThreadMessages(path []Entry) []ThreadMessage {
+	var transcript []ThreadMessage
 	var lastCompaction *CompactionData
+	var lastCompactionEntryID string
 
 	for _, entry := range path {
 		if entry.Type == EntryCompaction {
 			var cd CompactionData
 			if json.Unmarshal(entry.Data, &cd) == nil {
 				lastCompaction = &cd
+				lastCompactionEntryID = entry.ID
 			}
 		}
 	}
 
-	skipUntil := ""
+	skipIdx := -1
 	if lastCompaction != nil {
-		skipUntil = lastCompaction.FirstKeptEntryID
-		msgs = append(msgs, agentcore.Message{
-			Role:    agentcore.RoleSystem,
-			Content: lastCompaction.Summary,
-			Type:    agentcore.MessageTypeCompactionSummary,
+		if lastCompaction.FirstKeptEntryID != "" {
+			for i, entry := range path {
+				if entry.ID == lastCompaction.FirstKeptEntryID {
+					skipIdx = i
+					break
+				}
+			}
+		}
+		transcript = append(transcript, ThreadMessage{
+			EntryID: lastCompactionEntryID,
+			Message: agentcore.Message{
+				Role:    agentcore.RoleSystem,
+				Content: lastCompaction.Summary,
+				Type:    agentcore.MessageTypeCompactionSummary,
+			},
 		})
 	}
 
-	skipping := skipUntil != ""
-	for _, entry := range path {
-		if skipping {
-			if entry.ID == skipUntil {
-				skipping = false
-			} else {
-				continue
-			}
-		}
-
+	start := 0
+	if skipIdx >= 0 {
+		start = skipIdx
+	}
+	for _, entry := range path[start:] {
 		switch entry.Type {
 		case EntryMessage:
 			var msg agentcore.Message
 			if json.Unmarshal(entry.Data, &msg) == nil {
-				msgs = append(msgs, msg)
+				transcript = append(transcript, ThreadMessage{
+					EntryID: entry.ID,
+					Message: msg,
+				})
 			}
 		case EntryBranchSummary:
 			var bs BranchSummaryData
 			if json.Unmarshal(entry.Data, &bs) == nil {
-				msgs = append(msgs, agentcore.Message{
-					Role:    agentcore.RoleSystem,
-					Content: bs.Summary,
-					Type:    agentcore.MessageTypeBranchSummary,
+				transcript = append(transcript, ThreadMessage{
+					EntryID: entry.ID,
+					Message: agentcore.Message{
+						Role:    agentcore.RoleSystem,
+						Content: bs.Summary,
+						Type:    agentcore.MessageTypeBranchSummary,
+					},
 				})
 			}
 		}
 	}
 
-	return msgs
+	return transcript
 }
 
 // Info returns the public metadata for this session.
@@ -344,13 +388,15 @@ func (m *Manager) Info() Info {
 		info.UpdatedAt = m.entries[len(m.entries)-1].Timestamp
 	}
 
+	nameSet := false
 	for i := len(m.entries) - 1; i >= 0; i-- {
 		e := m.entries[i]
-		if e.Type == EntrySessionInfo {
+		if e.Type == EntrySessionInfo && !nameSet {
 			var meta map[string]string
 			if json.Unmarshal(e.Data, &meta) == nil {
-				if v, ok := meta["name"]; ok && info.Name == "" {
+				if v, ok := meta["name"]; ok {
 					info.Name = v
+					nameSet = true
 				}
 			}
 		}
@@ -366,39 +412,59 @@ func (m *Manager) Info() Info {
 }
 
 // CreateBranchedSession extracts root→leafID path into a new JSONL file.
-// Returns the new session's file path.
+// Returns the new session ID.
 func (m *Manager) CreateBranchedSession(ctx context.Context, store *FileStore) (string, error) {
+	type labelPair struct {
+		targetID string
+		label    string
+	}
 	m.mu.RLock()
 	path := m.pathToLeaf()
+	header := m.header
+	var labels []labelPair
+	for _, entry := range path {
+		if entry.Type == EntryLabel {
+			continue
+		}
+		if label, ok := m.labelsById[entry.ID]; ok {
+			labels = append(labels, labelPair{targetID: entry.ID, label: label})
+		}
+	}
 	m.mu.RUnlock()
 
 	newID := m.generateID()
 	newMgr, err := store.Create(ctx, CreateOptions{
 		ID:            newID,
-		Cwd:           m.header.Cwd,
-		ParentSession: m.header.ID,
+		Cwd:           header.Cwd,
+		ParentSession: header.ID,
 	})
 	if err != nil {
 		return "", fmt.Errorf("create branched session: %w", err)
 	}
 
+	prevID := ""
 	for _, entry := range path {
 		if entry.Type == EntryLabel {
 			continue
 		}
+		entry.ParentID = prevID
 		entry.Version = CurrentVersion
 		if err := newMgr.Append(ctx, entry); err != nil {
 			return "", fmt.Errorf("copy entry to branch: %w", err)
 		}
+		prevID = entry.ID
 	}
 
-	m.mu.RLock()
-	for _, entry := range path {
-		if label, ok := m.labelsById[entry.ID]; ok {
-			_ = newMgr.SetLabel(ctx, entry.ID, label)
+	for _, lp := range labels {
+		if err := newMgr.SetLabel(ctx, lp.targetID, lp.label); err != nil {
+			return "", fmt.Errorf("copy label to branch: %w", err)
 		}
 	}
-	m.mu.RUnlock()
+	if prevID != "" && len(labels) > 0 {
+		newMgr.mu.Lock()
+		newMgr.leafID = prevID
+		newMgr.mu.Unlock()
+	}
 
 	return newID, nil
 }
@@ -437,26 +503,11 @@ func (m *Manager) pathToLeaf() []Entry {
 }
 
 // ---------------------------------------------------------------------------
-// Persistence (lazy flush)
+// Persistence
 // ---------------------------------------------------------------------------
 
 func (m *Manager) persistEntry(entry Entry) error {
 	if !m.persist || m.filePath == "" {
-		return nil
-	}
-
-	hasAssistant := false
-	for _, e := range m.entries {
-		if e.Type == EntryMessage {
-			var msg agentcore.Message
-			if json.Unmarshal(e.Data, &msg) == nil && msg.Role == agentcore.RoleAssistant {
-				hasAssistant = true
-				break
-			}
-		}
-	}
-	if !hasAssistant {
-		m.flushed = false
 		return nil
 	}
 
@@ -476,6 +527,9 @@ func (m *Manager) persistEntry(entry Entry) error {
 		defer f.Close()
 		if _, err := f.Write(append(data, '\n')); err != nil {
 			return fmt.Errorf("write entry: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("sync entry: %w", err)
 		}
 		return nil
 	})
@@ -619,14 +673,15 @@ func migrateV3ToV4(entries []Entry) {
 // ---------------------------------------------------------------------------
 
 type FileStore struct {
-	dir     string
-	locks   map[string]*sync.RWMutex
-	locksMu sync.Mutex
+	dir      string
+	locks    map[string]*sync.RWMutex
+	lockRefs map[string]int
+	locksMu  sync.Mutex
 
 	// maxLocks caps the per-session lock cache. When the cache exceeds this
-	// limit the entire map is swapped for a fresh one under the global mutex.
-	// This prevents unbounded memory growth from long-running processes that
-	// create many sessions over time. The default (0) means unlimited.
+	// limit, idle (unreferenced) entries are pruned under the global mutex.
+	// Active locks are never evicted so concurrent callers share one mutex.
+	// The default (0) means unlimited.
 	maxLocks int
 }
 
@@ -634,8 +689,8 @@ type FileStore struct {
 type FileStoreOption func(*FileStore)
 
 // WithMaxLocks sets the maximum number of per-session locks cached by the
-// FileStore. When the cache exceeds this size it is pruned. Set to 0 for
-// unlimited (the default).
+// FileStore. When the cache exceeds this size idle entries are pruned. Set to 0
+// for unlimited (the default).
 func WithMaxLocks(n int) FileStoreOption {
 	return func(fs *FileStore) { fs.maxLocks = n }
 }
@@ -645,13 +700,25 @@ func NewFileStore(dir string, opts ...FileStoreOption) (*FileStore, error) {
 		return nil, fmt.Errorf("create session directory: %w", err)
 	}
 	fs := &FileStore{
-		dir:   dir,
-		locks: make(map[string]*sync.RWMutex),
+		dir:      dir,
+		locks:    make(map[string]*sync.RWMutex),
+		lockRefs: make(map[string]int),
 	}
 	for _, opt := range opts {
 		opt(fs)
 	}
 	return fs, nil
+}
+
+func (s *FileStore) pruneIdleLocksLocked() {
+	if s.maxLocks <= 0 || len(s.locks) < s.maxLocks {
+		return
+	}
+	for id := range s.locks {
+		if s.lockRefs[id] == 0 {
+			delete(s.locks, id)
+		}
+	}
 }
 
 func (s *FileStore) sessionLock(id string) *sync.RWMutex {
@@ -660,21 +727,69 @@ func (s *FileStore) sessionLock(id string) *sync.RWMutex {
 	if l, ok := s.locks[id]; ok {
 		return l
 	}
-
-	// Prune the lock cache when it exceeds the configured limit.
-	// Old locks that are no longer in active use are safe to discard
-	// because any concurrent holder still has a reference to their *sync.RWMutex.
-	if s.maxLocks > 0 && len(s.locks) >= s.maxLocks {
-		s.locks = make(map[string]*sync.RWMutex, s.maxLocks)
-	}
-
+	s.pruneIdleLocksLocked()
 	l := &sync.RWMutex{}
 	s.locks[id] = l
 	return l
 }
 
+func (s *FileStore) acquireSessionLock(id string) (*sync.RWMutex, func()) {
+	s.locksMu.Lock()
+	l, ok := s.locks[id]
+	if !ok {
+		s.pruneIdleLocksLocked()
+		l = &sync.RWMutex{}
+		s.locks[id] = l
+	}
+	s.lockRefs[id]++
+	s.locksMu.Unlock()
+
+	return l, func() {
+		s.locksMu.Lock()
+		s.lockRefs[id]--
+		if s.lockRefs[id] <= 0 {
+			delete(s.lockRefs, id)
+		}
+		s.locksMu.Unlock()
+	}
+}
+
 func (s *FileStore) path(sessionID string) string {
 	return filepath.Join(s.dir, sessionID+".jsonl")
+}
+
+func (s *FileStore) safePath(sessionID string) (string, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return "", err
+	}
+	baseDir := s.dir
+	if realDir, err := filepath.EvalSymlinks(s.dir); err == nil {
+		baseDir = realDir
+	} else if absDir, err := filepath.Abs(s.dir); err == nil {
+		baseDir = absDir
+	}
+	candidate := filepath.Join(baseDir, sessionID+".jsonl")
+	resolved := candidate
+	if realPath, err := filepath.EvalSymlinks(candidate); err == nil {
+		resolved = realPath
+	} else if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		target, rerr := os.Readlink(candidate)
+		if rerr != nil {
+			return "", fmt.Errorf("invalid session path %q: %w", sessionID, rerr)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(candidate), target)
+		}
+		resolved = filepath.Clean(target)
+		if realDir, err := filepath.EvalSymlinks(filepath.Dir(resolved)); err == nil {
+			resolved = filepath.Join(realDir, filepath.Base(resolved))
+		}
+	}
+	rel, err := filepath.Rel(baseDir, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("invalid session id %q: path escapes store directory", sessionID)
+	}
+	return candidate, nil
 }
 
 // validateSessionID rejects session IDs that could escape the store
@@ -693,6 +808,16 @@ func validateSessionID(id string) error {
 func (s *FileStore) Create(_ context.Context, opts CreateOptions) (*Manager, error) {
 	if opts.ID == "" {
 		opts.ID = generateID()
+	}
+
+	persist := !opts.InMemory
+	filePath := ""
+	if persist {
+		var err error
+		filePath, err = s.safePath(opts.ID)
+		if err != nil {
+			return nil, err
+		}
 	} else if err := validateSessionID(opts.ID); err != nil {
 		return nil, err
 	}
@@ -706,79 +831,85 @@ func (s *FileStore) Create(_ context.Context, opts CreateOptions) (*Manager, err
 		ParentSession: opts.ParentSession,
 	}
 
-	persist := !opts.InMemory
-	filePath := ""
-	if persist {
-		filePath = s.path(opts.ID)
-	}
-
 	mgr := newManager(header, filePath, persist)
 
 	if persist {
-		headerData, _ := json.Marshal(header)
-		if err := os.WriteFile(filePath, append(headerData, '\n'), 0o644); err != nil {
+		lock, release := s.acquireSessionLock(opts.ID)
+		lock.Lock()
+		defer release()
+		defer lock.Unlock()
+		if err := mgr.flushAll(); err != nil {
 			return nil, fmt.Errorf("write session header: %w", err)
 		}
-		mgr.flushed = true
 	}
 
 	return mgr, nil
 }
 
 func (s *FileStore) Open(_ context.Context, sessionID string) (*Manager, error) {
-	if err := validateSessionID(sessionID); err != nil {
+	filePath, err := s.safePath(sessionID)
+	if err != nil {
 		return nil, err
 	}
-	lock := s.sessionLock(sessionID)
+	lock, release := s.acquireSessionLock(sessionID)
 	lock.Lock()
+	defer release()
 	defer lock.Unlock()
-
-	f, err := os.Open(s.path(sessionID))
-	if err != nil {
-		return nil, fmt.Errorf("open session file: %w", err)
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
 
 	var header Header
 	var entries []Entry
 	headerParsed := false
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	mgr := newManager(header, filePath, true)
+	err = mgr.withFileLock(func() error {
+		f, err := os.Open(filePath)
+		if err != nil {
+			return fmt.Errorf("open session file: %w", err)
 		}
+		defer f.Close()
 
-		if !headerParsed {
-			var raw map[string]any
-			if err := json.Unmarshal([]byte(line), &raw); err == nil {
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
+
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+
+			if !headerParsed {
+				var raw map[string]any
+				if err := json.Unmarshal([]byte(line), &raw); err != nil {
+					return fmt.Errorf("parse session header: %w", err)
+				}
 				if t, ok := raw["type"].(string); ok && t == string(EntryHeader) {
 					if err := json.Unmarshal([]byte(line), &header); err != nil {
-						return nil, fmt.Errorf("parse session header: %w", err)
+						return fmt.Errorf("parse session header: %w", err)
 					}
 					headerParsed = true
 					continue
 				}
+				header = Header{
+					Type:    EntryHeader,
+					Version: 1,
+					ID:      sessionID,
+				}
+				headerParsed = true
 			}
-			header = Header{
-				Type:    EntryHeader,
-				Version: 1,
-				ID:      sessionID,
-			}
-			headerParsed = true
-		}
 
-		var entry Entry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
+			var entry Entry
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				continue
+			}
+			entries = append(entries, entry)
 		}
-		entries = append(entries, entry)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan session file: %w", err)
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("scan session file: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if !headerParsed {
@@ -796,7 +927,7 @@ func (s *FileStore) Open(_ context.Context, sessionID string) (*Manager, error) 
 		header.Version = CurrentVersion
 	}
 
-	mgr := newManager(header, s.path(sessionID), true)
+	mgr.header = header
 	mgr.entries = entries
 	mgr.flushed = true
 
@@ -843,7 +974,10 @@ func (s *FileStore) List(_ context.Context) ([]Info, error) {
 			continue
 		}
 		name := strings.TrimSuffix(de.Name(), ".jsonl")
-		info := s.readInfo(name)
+		info, err := s.readInfo(name)
+		if err != nil {
+			return nil, err
+		}
 		sessions = append(sessions, info)
 	}
 
@@ -855,38 +989,55 @@ func (s *FileStore) List(_ context.Context) ([]Info, error) {
 }
 
 func (s *FileStore) Delete(_ context.Context, sessionID string) error {
-	if err := validateSessionID(sessionID); err != nil {
+	filePath, err := s.safePath(sessionID)
+	if err != nil {
 		return err
 	}
-	lock := s.sessionLock(sessionID)
+	lock, release := s.acquireSessionLock(sessionID)
 	lock.Lock()
-	defer lock.Unlock()
+	defer func() {
+		lock.Unlock()
+		s.locksMu.Lock()
+		s.lockRefs[sessionID]--
+		if s.lockRefs[sessionID] <= 0 {
+			delete(s.lockRefs, sessionID)
+			if s.locks[sessionID] == lock {
+				delete(s.locks, sessionID)
+			}
+		}
+		s.locksMu.Unlock()
+	}()
+	_ = release
 
-	if err := os.Remove(s.path(sessionID)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("delete session: %w", err)
+	mgr := newManager(Header{}, filePath, true)
+	if err := mgr.withFileLock(func() error {
+		if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("delete session: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
-
-	s.locksMu.Lock()
-	delete(s.locks, sessionID)
-	s.locksMu.Unlock()
-
+	_ = os.Remove(filePath + ".lock")
 	return nil
 }
 
-// lockCleanup removes the per-session lock cache entry without touching the
-// underlying file. Useful when a session file has already been replaced
-// (e.g. during rewriteSession) and only the stale lock needs to be purged.
+// lockCleanup removes the per-session lock cache entry when idle without
+// touching the underlying file.
 func (s *FileStore) lockCleanup(sessionID string) {
 	s.locksMu.Lock()
-	delete(s.locks, sessionID)
+	if s.lockRefs[sessionID] == 0 {
+		delete(s.locks, sessionID)
+	}
 	s.locksMu.Unlock()
 }
 
 func (s *FileStore) Has(_ context.Context, sessionID string) (bool, error) {
-	if err := validateSessionID(sessionID); err != nil {
+	filePath, err := s.safePath(sessionID)
+	if err != nil {
 		return false, err
 	}
-	_, err := os.Stat(s.path(sessionID))
+	_, err = os.Stat(filePath)
 	if err == nil {
 		return true, nil
 	}
@@ -896,12 +1047,16 @@ func (s *FileStore) Has(_ context.Context, sessionID string) (bool, error) {
 	return false, fmt.Errorf("check session: %w", err)
 }
 
-func (s *FileStore) readInfo(sessionID string) Info {
+func (s *FileStore) readInfo(sessionID string) (Info, error) {
 	info := Info{ID: sessionID}
-
-	f, err := os.Open(s.path(sessionID))
+	filePath, err := s.safePath(sessionID)
 	if err != nil {
-		return info
+		return info, nil
+	}
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		return info, nil
 	}
 	defer f.Close()
 
@@ -953,13 +1108,16 @@ func (s *FileStore) readInfo(sessionID string) Info {
 		}
 		if entry.Type == EntryLabel {
 			var ld LabelData
-			if json.Unmarshal(entry.Data, &ld) == nil && ld.Label != "" {
+			if json.Unmarshal(entry.Data, &ld) == nil {
 				info.Label = ld.Label
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return info, fmt.Errorf("scan session info %q: %w", sessionID, err)
+	}
 
-	return info
+	return info, nil
 }
 
 // MessagesFromEntries rebuilds a Message slice from entries (flat, no tree awareness).
@@ -988,6 +1146,8 @@ func (m *Manager) generateID() string {
 	return fmt.Sprintf("%d_%d", time.Now().UnixNano(), m.idCounter)
 }
 
+var globalIDCounter atomic.Int64
+
 func generateID() string {
-	return fmt.Sprintf("%d_%d", time.Now().UnixNano(), 1)
+	return fmt.Sprintf("%d_%d", time.Now().UnixNano(), globalIDCounter.Add(1))
 }

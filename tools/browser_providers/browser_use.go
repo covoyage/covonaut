@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 )
@@ -17,8 +19,11 @@ type BrowserUseProvider struct {
 
 func NewBrowserUseProvider() *BrowserUseProvider {
 	return &BrowserUseProvider{
-		apiKey:     os.Getenv("BROWSER_USE_API_KEY"),
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		apiKey: os.Getenv("BROWSER_USE_API_KEY"),
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: util.StripAuthOnCrossHostRedirect,
+		},
 	}
 }
 
@@ -55,12 +60,12 @@ func (p *BrowserUseProvider) CreateSession(taskID string) (map[string]string, er
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBytes))
 		return nil, fmt.Errorf("browser_use API error %d: %s", resp.StatusCode, string(body))
 	}
 
 	var result map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxProviderResponseBytes)).Decode(&result); err != nil {
 		return nil, err
 	}
 
@@ -86,7 +91,7 @@ func (p *BrowserUseProvider) CloseSession(sessionID string) error {
 		return fmt.Errorf("marshal request body: %w", err)
 	}
 
-	req, err := http.NewRequest("PATCH", fmt.Sprintf("https://api.browser-use.com/v3/browsers/%s", sessionID), bytes.NewReader(data))
+	req, err := http.NewRequest("PATCH", fmt.Sprintf("https://api.browser-use.com/v3/browsers/%s", url.PathEscape(sessionID)), bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -101,7 +106,7 @@ func (p *BrowserUseProvider) CloseSession(sessionID string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBytes))
 		return fmt.Errorf("browser_use close error %d: %s", resp.StatusCode, string(body))
 	}
 

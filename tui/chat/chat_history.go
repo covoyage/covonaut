@@ -486,6 +486,16 @@ func (h *ChatHistory) CollapseConsecutiveTools() {
 	h.dirty = true
 }
 
+func sanitizeChatMessage(m *ChatMessage) {
+	m.Text = core.SanitizePreserveSGR(m.Text)
+	m.Detail = core.SanitizePreserveSGR(m.Detail)
+	m.Meta = core.SanitizePreserveSGR(m.Meta)
+	m.ArgPreview = core.SanitizePreserveSGR(m.ArgPreview)
+	for i := range m.ThinkingSegments {
+		m.ThinkingSegments[i].Text = core.SanitizePreserveSGR(m.ThinkingSegments[i].Text)
+	}
+}
+
 // Append adds a new message, auto-scrolling to the bottom when follow-tail
 // is enabled. If m.ID is empty, a new unique ID is generated and returned.
 func (h *ChatHistory) Append(m ChatMessage) string {
@@ -502,6 +512,7 @@ func (h *ChatHistory) Append(m ChatMessage) string {
 	if m.At.IsZero() {
 		m.At = time.Now()
 	}
+	sanitizeChatMessage(&m)
 	h.messages = append(h.messages, m)
 	h.dirty = true
 	// Clear selection since content changed invalidates absolute indices
@@ -529,6 +540,7 @@ func (h *ChatHistory) PatchMessage(id string, fn func(m *ChatMessage)) bool {
 	for i := range h.messages {
 		if h.messages[i].ID == id {
 			fn(&h.messages[i])
+			sanitizeChatMessage(&h.messages[i])
 			h.messages[i].cachedLines = nil
 			h.dirty = true
 			h.selActive = false
@@ -559,6 +571,7 @@ func (h *ChatHistory) PatchLastAssistantReply(fn func(m *ChatMessage)) bool {
 			continue
 		}
 		fn(m)
+		sanitizeChatMessage(m)
 		m.cachedLines = nil
 		h.dirty = true
 		h.mu.Unlock()
@@ -581,6 +594,7 @@ func (h *ChatHistory) AppendDeltaWithKind(id, delta, kind string) string {
 	if delta == "" {
 		return id
 	}
+	delta = core.SanitizePreserveSGR(delta)
 
 	h.mu.Lock()
 
@@ -713,14 +727,16 @@ func (h *ChatHistory) emitTurnLocked(through int) []string {
 // emitPendingTurn archives completed turns before the latest user prompt.
 // The current turn stays in the live viewport until the next prompt arrives.
 func (h *ChatHistory) emitPendingTurn() {
+	h.mu.Lock()
 	if !h.scrollback || h.emitFn == nil {
+		h.mu.Unlock()
 		return
 	}
-	h.mu.Lock()
+	emitFn := h.emitFn
 	if lines := h.emitPreviousTurnsLocked(); len(lines) > 0 {
 		h.dirty = true
 		h.mu.Unlock()
-		h.emitFn(lines)
+		emitFn(lines)
 		h.mu.Lock()
 	}
 	h.mu.Unlock()
@@ -768,6 +784,20 @@ func (h *ChatHistory) RemoveMessage(id string) bool {
 	for i := range h.messages {
 		if h.messages[i].ID == id {
 			h.messages = append(h.messages[:i], h.messages[i+1:]...)
+			if h.expandedGroups != nil {
+				shifted := make(map[int]bool, len(h.expandedGroups))
+				for idx, v := range h.expandedGroups {
+					if idx < i {
+						shifted[idx] = v
+					} else if idx > i {
+						shifted[idx-1] = v
+					}
+				}
+				h.expandedGroups = shifted
+			}
+			if h.revealUntil > i {
+				h.revealUntil--
+			}
 			h.dirty = true
 			h.selActive = false
 			h.selDragging = false
@@ -784,6 +814,10 @@ func (h *ChatHistory) RemoveMessage(id string) bool {
 func (h *ChatHistory) Clear() {
 	h.mu.Lock()
 	h.messages = nil
+	h.emittedIDs = nil
+	h.expandedGroups = nil
+	h.copiedID = ""
+	h.chipMenuID = ""
 	h.offset = 0
 	h.cachedAll = nil
 	h.cachedMsgRanges = nil
@@ -1459,17 +1493,18 @@ func (h *ChatHistory) handleMouse(m core.MouseMsg) {
 			h.closeChipMenuLocked()
 			needInvalidate = true
 		}
-		if h.tryToggleThinkingAtLineLocked(absLine) {
+		// Click on a tool row: expand/collapse its stored result body;
+		// click on a tool-group header: collapse/expand the whole group.
+		// Consumed clicks do not start a text selection. Checked before the
+		// thinking handler so tool rows are not shadowed by generic handlers.
+		if h.tryToggleToolDetailAtLineLocked(absLine) {
 			h.dirty = true
 			needInvalidate = true
 			h.mu.Unlock()
 			h.invalidate()
 			return
 		}
-		// Click on a tool row: expand/collapse its stored result body;
-		// click on a tool-group header: collapse/expand the whole group.
-		// Consumed clicks do not start a text selection.
-		if h.tryToggleToolDetailAtLineLocked(absLine) {
+		if h.tryToggleThinkingAtLineLocked(absLine) {
 			h.dirty = true
 			needInvalidate = true
 			h.mu.Unlock()
@@ -1705,15 +1740,8 @@ func (h *ChatHistory) tryToggleThinkingAtLineLocked(absLine int64) bool {
 		return false
 	}
 	msg := &h.messages[msgRange.msgIndex]
-	if msg.Role == RoleTool && msg.Collapsed {
-		msg.Collapsed = false
-		msg.cachedLines = nil
-		return true
-	}
-	if msg.Role == RoleTool && !msg.Collapsed {
-		msg.Collapsed = true
-		msg.cachedLines = nil
-		return true
+	if msg.Role == RoleTool {
+		return false
 	}
 	if msg.Role == RoleAssistant && msg.Collapsed {
 		msg.Collapsed = false
@@ -1752,7 +1780,7 @@ func (h *ChatHistory) tryToggleThinkingAtLineLocked(absLine int64) bool {
 		if !seg.Collapsed {
 			// Content lines
 			contentLines := int64(len(core.WrapAnsi(seg.Text, h.cachedWidth)))
-			if lineOffset > currentLine && lineOffset <= currentLine+contentLines {
+			if lineOffset >= currentLine && lineOffset < currentLine+contentLines {
 				seg.Collapsed = !seg.Collapsed
 				msg.cachedLines = nil
 				return true
@@ -1892,6 +1920,7 @@ func (h *ChatHistory) getSelectedTextLocked() string {
 func (h *ChatHistory) clearLineCacheLocked() {
 	for i := range h.messages {
 		h.messages[i].cachedLines = nil
+		h.messages[i].mdCheckpoint = nil
 	}
 }
 
@@ -2465,8 +2494,8 @@ func (h *ChatHistory) renderMessage(m *ChatMessage, theme ChatHistoryTheme, widt
 			if idx := strings.IndexByte(firstLine, '\n'); idx > 0 {
 				firstLine = firstLine[:idx]
 			}
-			if len(firstLine) > 80 {
-				firstLine = firstLine[:77] + "..."
+			if runes := []rune(firstLine); len(runes) > 80 {
+				firstLine = string(runes[:77]) + "..."
 			}
 			head := theme.ToolBorder.Render("▌") + " " + theme.DimStyle.Render(firstLine)
 			lines := core.WrapAnsi(head, width)

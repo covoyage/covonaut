@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -89,11 +88,43 @@ func findAgentBrowserBinary() (string, error) {
 	return "", errAgentBrowserNotFound
 }
 
-func (m *AgentBrowserManager) sessionSocketDir(taskID string) string {
-	return filepath.Join(m.socketBaseDir, fmt.Sprintf("agent-browser-%s", taskID))
+func validateAgentBrowserTaskID(taskID string) error {
+	if strings.TrimSpace(taskID) == "" {
+		return fmt.Errorf("agent-browser taskID cannot be empty")
+	}
+	if strings.HasPrefix(taskID, "-") {
+		return fmt.Errorf("invalid agent-browser taskID %q: must not start with '-'", taskID)
+	}
+	if strings.ContainsAny(taskID, "/\\\x00") || strings.Contains(taskID, "..") {
+		return fmt.Errorf("invalid agent-browser taskID %q: path traversal characters are forbidden", taskID)
+	}
+	return nil
+}
+
+func (m *AgentBrowserManager) sessionSocketDir(taskID string) (string, error) {
+	if err := validateAgentBrowserTaskID(taskID); err != nil {
+		return "", err
+	}
+	baseAbs, err := filepath.Abs(m.socketBaseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve socket base dir: %w", err)
+	}
+	dir := filepath.Join(baseAbs, fmt.Sprintf("agent-browser-%s", taskID))
+	dirAbs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve session socket dir: %w", err)
+	}
+	rel, err := filepath.Rel(baseAbs, dirAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+		return "", fmt.Errorf("invalid agent-browser taskID %q: socket dir escapes base dir", taskID)
+	}
+	return dirAbs, nil
 }
 
 func (m *AgentBrowserManager) EnsureSession(ctx context.Context, taskID string) (*AgentBrowserSession, error) {
+	if err := validateAgentBrowserTaskID(taskID); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -101,11 +132,48 @@ func (m *AgentBrowserManager) EnsureSession(ctx context.Context, taskID string) 
 		return existing, nil
 	}
 
-	socketDir := m.sessionSocketDir(taskID)
-	os.MkdirAll(socketDir, 0700)
+	socketDir, err := m.sessionSocketDir(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(socketDir, 0700); err != nil {
+		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	dirInfo, err := os.Lstat(socketDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat socket dir: %w", err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("socket dir %s is not a real directory", socketDir)
+	}
+	if !isOwnedByCurrentUser(dirInfo) {
+		return nil, fmt.Errorf("socket dir %s is not owned by current user", socketDir)
+	}
 
 	ownerPIDPath := filepath.Join(socketDir, "owner_pid")
-	os.WriteFile(ownerPIDPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600)
+	if info, statErr := os.Lstat(ownerPIDPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("owner_pid %s is not a regular file", ownerPIDPath)
+		}
+		if !isOwnedByCurrentUser(info) {
+			return nil, fmt.Errorf("owner_pid %s is not owned by current user", ownerPIDPath)
+		}
+		_ = os.Remove(ownerPIDPath)
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("stat owner_pid: %w", statErr)
+	}
+	f, err := os.OpenFile(ownerPIDPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("create owner_pid: %w", err)
+	}
+	_, writeErr := fmt.Fprintf(f, "%d\n", os.Getpid())
+	closeErr := f.Close()
+	if writeErr != nil {
+		return nil, fmt.Errorf("write owner_pid: %w", writeErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close owner_pid: %w", closeErr)
+	}
 
 	session := &AgentBrowserSession{
 		TaskID:    taskID,
@@ -156,9 +224,12 @@ func (m *AgentBrowserManager) RunCommand(taskID string, command string, args []s
 	return m.runABCommand(taskID, command, args, timeout)
 }
 
-func (m *AgentBrowserManager) buildABCommand(ctx context.Context, taskID string, command string, args []string) *exec.Cmd {
+func (m *AgentBrowserManager) buildABCommand(ctx context.Context, taskID string, command string, args []string) (*exec.Cmd, error) {
+	socketDir, err := m.sessionSocketDir(taskID)
+	if err != nil {
+		return nil, err
+	}
 	binary := m.binaryPath
-	socketDir := m.sessionSocketDir(taskID)
 
 	allArgs := []string{"--session", taskID, "--json", command}
 	allArgs = append(allArgs, args...)
@@ -178,7 +249,7 @@ func (m *AgentBrowserManager) buildABCommand(ctx context.Context, taskID string,
 		"AGENT_BROWSER_IDLE_TIMEOUT_MS=300000",
 	)
 
-	return cmd
+	return cmd, nil
 }
 
 func (m *AgentBrowserManager) runABCommand(taskID string, command string, args []string, timeout time.Duration) (*AgentBrowserResult, error) {
@@ -192,11 +263,15 @@ func (m *AgentBrowserManager) runABCommand(taskID string, command string, args [
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := m.buildABCommand(ctx, taskID, command, args)
+	cmd, err := m.buildABCommand(ctx, taskID, command, args)
+	if err != nil {
+		return nil, err
+	}
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: 10 * 1024 * 1024}
+	stderr := &limitedBuffer{limit: 1 * 1024 * 1024}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		outStr := strings.TrimSpace(stdout.String())
@@ -251,7 +326,7 @@ func (m *AgentBrowserManager) runABCommand(taskID string, command string, args [
 // Convenience wrappers
 
 func (m *AgentBrowserManager) Navigate(taskID string, url string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "open", []string{url}, timeout)
+	return m.RunCommand(taskID, "open", []string{"--", url}, timeout)
 }
 
 func (m *AgentBrowserManager) Snapshot(taskID string, timeout time.Duration) (*AgentBrowserResult, error) {
@@ -259,15 +334,15 @@ func (m *AgentBrowserManager) Snapshot(taskID string, timeout time.Duration) (*A
 }
 
 func (m *AgentBrowserManager) Click(taskID string, ref string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "click", []string{ref}, timeout)
+	return m.RunCommand(taskID, "click", []string{"--", ref}, timeout)
 }
 
 func (m *AgentBrowserManager) Fill(taskID string, ref string, text string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "fill", []string{ref, text}, timeout)
+	return m.RunCommand(taskID, "fill", []string{"--", ref, text}, timeout)
 }
 
 func (m *AgentBrowserManager) Scroll(taskID string, direction string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "scroll", []string{direction, "500"}, timeout)
+	return m.RunCommand(taskID, "scroll", []string{"--", direction, "500"}, timeout)
 }
 
 func (m *AgentBrowserManager) Back(taskID string, timeout time.Duration) (*AgentBrowserResult, error) {
@@ -275,7 +350,7 @@ func (m *AgentBrowserManager) Back(taskID string, timeout time.Duration) (*Agent
 }
 
 func (m *AgentBrowserManager) PressKey(taskID string, key string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "press", []string{key}, timeout)
+	return m.RunCommand(taskID, "press", []string{"--", key}, timeout)
 }
 
 func (m *AgentBrowserManager) Screenshot(taskID string, timeout time.Duration) (*AgentBrowserResult, error) {
@@ -283,7 +358,7 @@ func (m *AgentBrowserManager) Screenshot(taskID string, timeout time.Duration) (
 }
 
 func (m *AgentBrowserManager) Evaluate(taskID string, expression string, timeout time.Duration) (*AgentBrowserResult, error) {
-	return m.RunCommand(taskID, "eval", []string{expression}, timeout)
+	return m.RunCommand(taskID, "eval", []string{"--", expression}, timeout)
 }
 
 func (m *AgentBrowserManager) Console(taskID string, timeout time.Duration) (*AgentBrowserResult, error) {
@@ -314,19 +389,30 @@ func (m *AgentBrowserManager) Console(taskID string, timeout time.Duration) (*Ag
 func (m *AgentBrowserManager) CreateChromeDPContext(taskID string) (context.Context, context.CancelFunc, error) {
 	m.mu.Lock()
 	session, ok := m.sessions[taskID]
-	m.mu.Unlock()
 	if !ok {
+		m.mu.Unlock()
 		return nil, nil, fmt.Errorf("no session for task %s", taskID)
 	}
+	cdpURL := session.CDPURL
+	socketDir := session.SocketDir
+	m.mu.Unlock()
 
-	if session.CDPURL == "" {
-		session.CDPURL = m.discoverCDPURL(session.SocketDir)
+	if cdpURL == "" {
+		discovered := m.discoverCDPURL(socketDir)
+		if discovered != "" {
+			m.mu.Lock()
+			if s, stillOK := m.sessions[taskID]; stillOK {
+				s.CDPURL = discovered
+			}
+			m.mu.Unlock()
+			cdpURL = discovered
+		}
 	}
-	if session.CDPURL == "" {
+	if cdpURL == "" {
 		return nil, nil, fmt.Errorf("CDP URL not available for task %s", taskID)
 	}
 
-	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), session.CDPURL)
+	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), cdpURL)
 	browserCtx, cancel := chromedp.NewContext(allocCtx)
 	cancelFn := func() {
 		cancel()

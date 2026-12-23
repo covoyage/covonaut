@@ -68,3 +68,37 @@ func TestDefaultBaseURL(t *testing.T) {
 		t.Fatalf("unexpected default URL: %s", defaultBaseURL)
 	}
 }
+
+func TestNew_EmptyAPIKeyErrorsOnCall(t *testing.T) {
+	p := New(Config{})
+	if _, err := p.Complete(context.Background(), &agentcore.ProviderRequest{Model: "mistral-large"}); err == nil {
+		t.Fatal("expected error from Complete with empty APIKey")
+	}
+	if _, err := p.Stream(context.Background(), &agentcore.ProviderRequest{Model: "mistral-large"}); err == nil {
+		t.Fatal("expected error from Stream with empty APIKey")
+	}
+}
+
+func TestNew_ForwardsClientAndExtraHeaders(t *testing.T) {
+	var gotHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Mistral-Test")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	p := New(Config{
+		APIKey:       "test-key",
+		BaseURL:      srv.URL,
+		Client:       srv.Client(),
+		ExtraHeaders: map[string]string{"X-Mistral-Test": "forwarded"},
+	})
+	resp, err := p.Complete(context.Background(), &agentcore.ProviderRequest{Model: "mistral-large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "ok" || gotHeader != "forwarded" {
+		t.Fatalf("resp=%+v gotHeader=%q", resp, gotHeader)
+	}
+}

@@ -121,9 +121,9 @@ func TestEditorMouseSelectionReplaceAndNoopDeletePreservesRedo(t *testing.T) {
 	}
 
 	// Undo once, then press Ctrl+U at col 0 (no-op) — redo stack must stay intact.
-	e.Update(core.KeyMsg{Data: "\x1a"}) // undo -> "hello world"
-	e.Update(core.KeyMsg{Data: "\x01"}) // Ctrl+A -> col 0
-	e.Update(core.KeyMsg{Data: "\x15"}) // Ctrl+U at col 0 (no-op)
+	e.Update(core.KeyMsg{Data: "\x1a"})        // undo -> "hello world"
+	e.Update(core.KeyMsg{Data: "\x01"})        // Ctrl+A -> col 0
+	e.Update(core.KeyMsg{Data: "\x15"})        // Ctrl+U at col 0 (no-op)
 	e.Update(core.KeyMsg{Data: "\x1b[122;6u"}) // Ctrl+Shift+Z redo -> "hello G"
 	if got := e.GetValue(); got != "hello G" {
 		t.Fatalf("no-op delete at col 0 wiped redo stack: got %q, want %q", got, "hello G")

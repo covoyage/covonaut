@@ -414,3 +414,180 @@ func TestProviderComplete_MergesExtraHeaders(t *testing.T) {
 		t.Fatalf("x-api-key = %q (ExtraHeaders should override defaults)", gotHeaders.Get("x-api-key"))
 	}
 }
+
+func TestConvertMessages_MultiSystemCachingAndToolDefaults(t *testing.T) {
+	cc := &agentcore.CacheControlMarker{Type: "ephemeral"}
+	sys, msgs := ConvertMessagesWithSystem([]agentcore.Message{
+		{Role: agentcore.RoleSystem, Content: "sys1", CacheControl: cc},
+		{Role: agentcore.RoleSystem, Content: "sys2"},
+		{
+			Role:         agentcore.RoleUser,
+			Content:      "first",
+			Blocks:       []agentcore.ContentBlock{{Kind: agentcore.BlockKindText, Text: "second"}},
+			CacheControl: cc,
+		},
+		{Role: agentcore.RoleAssistant}, // empty assistant message should be skipped
+		{
+			Role:         agentcore.RoleAssistant,
+			ToolCalls:    []agentcore.ToolCall{{ID: "t1", Name: "fn", Arguments: ""}},
+			CacheControl: cc,
+		},
+		{Role: agentcore.RoleTool, ToolCallID: "t1", Content: "res1", CacheControl: cc},
+		{Role: agentcore.RoleUser, Content: "extra", CacheControl: cc}, // 5th breakpoint must be capped
+	}, "")
+
+	sysBlocks, ok := sys.([]SystemBlock)
+	if !ok || len(sysBlocks) != 2 || sysBlocks[0].CacheControl == nil || sysBlocks[1].CacheControl != nil {
+		t.Fatalf("sysBlocks = %#v", sys)
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("expected empty assistant skipped (4 msgs), got %d: %#v", len(msgs), msgs)
+	}
+	// User message has 2 blocks; only the last block gets cache_control.
+	if msgs[0].Content[0].CacheControl != nil || msgs[0].Content[1].CacheControl == nil {
+		t.Fatalf("expected cache_control only on last user block, got %#v", msgs[0].Content)
+	}
+	// tool_use with empty args must marshal input: {}.
+	raw, err := json.Marshal(msgs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"input":{}`) {
+		t.Fatalf("expected empty input object in tool_use, got %s", raw)
+	}
+	// Tool result got 4th breakpoint; 5th on trailing user message was capped.
+	if msgs[2].Content[0].CacheControl == nil {
+		t.Fatalf("expected cache_control on tool_result, got %#v", msgs[2].Content[0])
+	}
+	if msgs[3].Content[0].CacheControl != nil {
+		t.Fatalf("expected breakpoint cap at 4, got %#v", msgs[3].Content[0])
+	}
+
+	// Without system CacheControl, system joins with \n\n as a plain string.
+	joined, _ := ConvertMessagesWithSystem([]agentcore.Message{
+		{Role: agentcore.RoleSystem, Content: "a"},
+		{Role: agentcore.RoleSystem, Content: "b"},
+	}, "c")
+	if joined != "a\n\nb\n\nc" {
+		t.Fatalf("joined = %#v", joined)
+	}
+}
+
+func TestProvider_FinishReasonTemperatureAndStreamErrors(t *testing.T) {
+	var gotBody map[string]any
+	var gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"hi"}],"stop_reason":"max_tokens","usage":{"input_tokens":2,"output_tokens":3}}`))
+	}))
+	defer srv.Close()
+
+	p := New(Config{
+		APIKey:       "k",
+		BaseURL:      srv.URL,
+		Client:       srv.Client(),
+		ExtraHeaders: map[string]string{"content-type": "text/plain"},
+	})
+	resp, err := p.Complete(context.Background(), &agentcore.ProviderRequest{
+		Model:       "claude-sonnet",
+		Temperature: 0.5,
+		Thinking:    &agentcore.ThinkingConfig{Effort: agentcore.ThinkingEffortLow},
+		Messages:    []agentcore.Message{{Role: agentcore.RoleUser, Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.FinishReason != "length" {
+		t.Fatalf("FinishReason = %q, want length", resp.FinishReason)
+	}
+	if _, hasTemp := gotBody["temperature"]; hasTemp {
+		t.Fatalf("non-1.0 temperature must be omitted with thinking: %#v", gotBody)
+	}
+	if gotCT != "application/json" {
+		t.Fatalf("Content-Type overridden to %q", gotCT)
+	}
+
+	// Stream: input_json_delta carries ToolCallID/Name, message_delta with OutputTokens==0 emits usage & FinishReason.
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(strings.Join([]string{
+			`event: message_start`,
+			`data: {"message":{"usage":{"input_tokens":5}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"index":0,"content_block":{"type":"tool_use","id":"tu_9","name":"calc"}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":0}}`,
+			``,
+			`event: message_stop`,
+			`data: {}`,
+			``,
+		}, "\n")))
+	}))
+	defer streamSrv.Close()
+
+	ps := New(Config{APIKey: "k", BaseURL: streamSrv.URL, Client: streamSrv.Client()})
+	ch, err := ps.Stream(context.Background(), &agentcore.ProviderRequest{Model: "claude-sonnet"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocks []agentcore.ContentBlock
+	var finishReason string
+	var usageEvents int
+	for sd := range ch {
+		if sd.Err != nil {
+			t.Fatal(sd.Err)
+		}
+		blocks = agentcore.MergeContentBlocks(blocks, sd.Blocks...)
+		if sd.FinishReason != "" {
+			finishReason = sd.FinishReason
+		}
+		if sd.Usage != nil {
+			usageEvents++
+		}
+	}
+	if len(blocks) != 1 || blocks[0].ToolCallID != "tu_9" || blocks[0].Name != "calc" || blocks[0].Arguments != `{"x":1}` {
+		t.Fatalf("blocks = %+v", blocks)
+	}
+	if finishReason != "tool_calls" || usageEvents != 2 {
+		t.Fatalf("finishReason=%q usageEvents=%d", finishReason, usageEvents)
+	}
+
+	// Mid-stream event: error.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: error\ndata: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"down\"}}\n\n"))
+	}))
+	defer errSrv.Close()
+	pe := New(Config{APIKey: "k", BaseURL: errSrv.URL, Client: errSrv.Client()})
+	chErr, err := pe.Stream(context.Background(), &agentcore.ProviderRequest{Model: "claude-sonnet"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for sd := range chErr {
+		if sd.Err != nil {
+			gotErr = sd.Err
+		}
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "down") {
+		t.Fatalf("gotErr = %v", gotErr)
+	}
+}
+
+func TestParseDataURL_CaseInsensitiveAndStripsParams(t *testing.T) {
+	data, mime, ok := ParseDataURL("DATA:image/png;charset=utf-8;BASE64,aGVsbG8=", "")
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if mime != "image/png" || data != "aGVsbG8=" {
+		t.Fatalf("got mime=%q data=%q", mime, data)
+	}
+}

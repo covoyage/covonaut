@@ -424,9 +424,13 @@ func indexSubstr(r []rune, i int64, s string) int64 {
 	if sLen == 0 || sLen > n-i {
 		return -1
 	}
+	first := sr[0]
 	for j := i; j+sLen <= n; j++ {
+		if r[j] != first {
+			continue
+		}
 		match := true
-		for k := int64(0); k < sLen; k++ {
+		for k := int64(1); k < sLen; k++ {
 			if r[j+k] != sr[k] {
 				match = false
 				break

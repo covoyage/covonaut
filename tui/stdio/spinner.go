@@ -99,13 +99,18 @@ func (s *Spinner) StopFail(msg string) {
 
 func (s *Spinner) animate() {
 	defer close(s.doneCh)
-
-	idx := 0
-	ticker := time.NewTicker(s.style.Interval)
-	defer ticker.Stop()
-
 	fmt.Fprint(s.writer, terminal.HideCursor())
 	defer fmt.Fprint(s.writer, terminal.ShowCursor())
+
+	idx := 0
+	if s.style.Interval <= 0 {
+		s.style.Interval = 100 * time.Millisecond
+	}
+	if len(s.style.Frames) == 0 {
+		s.style.Frames = []string{"..."}
+	}
+	ticker := time.NewTicker(s.style.Interval)
+	defer ticker.Stop()
 
 	for {
 		s.mu.Lock()

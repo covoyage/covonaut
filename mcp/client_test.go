@@ -103,11 +103,12 @@ func TestStdioClient_ListsResourcesAndPrompts(t *testing.T) {
 
 func TestStdioClient_CaptureStderrCapsBuffer(t *testing.T) {
 	oldPrefix := strings.Repeat("old-prefix-", 600)
+	stderr := io.NopCloser(strings.NewReader(oldPrefix + "\ntrailer\n"))
 	client := &Client{
-		stderr: io.NopCloser(strings.NewReader(oldPrefix + "\ntrailer\n")),
+		stderr: stderr,
 	}
 
-	client.captureStderr()
+	client.captureStderr(0, stderr)
 
 	client.mu.Lock()
 	defer client.mu.Unlock()

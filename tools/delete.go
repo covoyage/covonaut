@@ -46,14 +46,36 @@ type DeleteToolInput struct {
 
 // isProtected checks if a path is protected from deletion.
 func isProtected(path string, protected []string) bool {
-	absPath, _ := filepath.Abs(path)
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return true
+	}
+	absPath = filepath.Clean(absPath)
+	resolvedPath := resolveComparablePath(absPath, false)
 	for _, p := range protected {
-		absP, _ := filepath.Abs(p)
-		if absPath == absP || strings.HasPrefix(absPath, absP+string(filepath.Separator)) {
+		absP, err := filepath.Abs(p)
+		if err != nil {
+			continue
+		}
+		absP = filepath.Clean(absP)
+		resolvedP := resolveComparablePath(absP, false)
+		if matchesProtectedPrefix(absPath, absP) || matchesProtectedPrefix(resolvedPath, resolvedP) ||
+			matchesProtectedPrefix(absPath, resolvedP) || matchesProtectedPrefix(resolvedPath, absP) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchesProtectedPrefix(path, prefix string) bool {
+	if path == prefix {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(prefix, sep) {
+		return strings.HasPrefix(path, prefix)
+	}
+	return strings.HasPrefix(path, prefix+sep)
 }
 
 // NewDeleteTool creates a file/directory deletion tool.
@@ -66,7 +88,7 @@ func NewDeleteTool(cwd string, cfg *DeleteToolConfig) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "delete",
 		Description: "Delete a file or directory. Files and directories are moved to the platform trash so they can be restored. " +
-			"Requires explicit confirmation for directories and protected paths. " +
+			"Requires explicit confirmation for directories. " +
 			"Protected paths (e.g. system directories) cannot be deleted.",
 		Parameters: map[string]any{
 			"type": "object",
@@ -77,7 +99,7 @@ func NewDeleteTool(cwd string, cfg *DeleteToolConfig) *agentcore.Tool {
 				},
 				"confirm": map[string]any{
 					"type":        "boolean",
-					"description": "Must be true to confirm deletion of directories or protected paths",
+					"description": "Must be true to confirm deletion of directories",
 				},
 			},
 			"required": []any{"path"},
@@ -94,11 +116,9 @@ func NewDeleteTool(cwd string, cfg *DeleteToolConfig) *agentcore.Tool {
 
 			resolved := resolvePath(input.Path, cwd)
 
-			// Check if protected.
+			// Check if protected (cannot be bypassed with confirm=true).
 			if isProtected(resolved, cfg.ProtectedPaths) {
-				if !input.Confirm {
-					return resultErrf("path '%s' is protected. Set confirm=true to delete.", input.Path)
-				}
+				return resultErrf("path '%s' is protected and cannot be deleted", input.Path)
 			}
 
 			info, err := cfg.Operations.Stat(resolved)
@@ -117,7 +137,9 @@ func NewDeleteTool(cwd string, cfg *DeleteToolConfig) *agentcore.Tool {
 			}
 
 			// Perform deletion.
-			if isDir {
+			if _, isDefault := cfg.Operations.(DefaultDeleteOperations); isDefault {
+				err = TrashPathContext(ctx, resolved)
+			} else if isDir {
 				err = cfg.Operations.RemoveAll(resolved)
 			} else {
 				err = cfg.Operations.Remove(resolved)

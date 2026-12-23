@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"os"
@@ -65,24 +66,35 @@ func DownloadFile(part *FilePart, destPath string) error {
 	return nil
 }
 
-var safeHTTPClient = &http.Client{
-	Timeout: 60 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        10,
-		IdleConnTimeout:     30 * time.Second,
-		DisableKeepAlives:   false,
-		TLSHandshakeTimeout: 10 * time.Second,
-	},
+var defaultDownloadPolicy = util.Policy{
+	AllowHTTP:   true,
+	ErrorPrefix: "a2a download",
 }
 
-// DownloadFileFromURI downloads a file from a URI and returns its bytes.
+var safeHTTPClient = defaultDownloadPolicy.NewHTTPClient(60 * time.Second)
+
+// DownloadFileFromURI downloads a file from a public URI and returns its bytes.
+// Private, loopback, link-local, metadata, and special-purpose IPs are blocked.
 func DownloadFileFromURI(ctx context.Context, uri string) ([]byte, error) {
+	return downloadFileWithClient(ctx, safeHTTPClient, uri)
+}
+
+// DownloadFileFromURIWithPolicy downloads a file from a URI using an explicit
+// safenet policy.
+func DownloadFileFromURIWithPolicy(ctx context.Context, uri string, policy util.Policy) ([]byte, error) {
+	if policy.ErrorPrefix == "" {
+		policy.ErrorPrefix = "a2a download"
+	}
+	return downloadFileWithClient(ctx, policy.NewHTTPClient(60*time.Second), uri)
+}
+
+func downloadFileWithClient(ctx context.Context, client *http.Client, uri string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := safeHTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

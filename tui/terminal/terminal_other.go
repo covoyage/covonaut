@@ -2,7 +2,11 @@
 
 package terminal
 
-import "errors"
+import (
+	"errors"
+
+	"golang.org/x/term"
+)
 
 // Fallback stubs for platforms where termios ioctl details are not yet
 // implemented. ProcessTerminal will return an error from Start(); callers
@@ -19,6 +23,10 @@ func setTermios(fd uintptr, t *termios) error {
 }
 
 func makeRaw(orig termios) termios { return orig }
+
+func makeRawMode(fd uintptr) (*term.State, error) {
+	return term.MakeRaw(int(fd))
+}
 
 func getWinsize(fd uintptr) (cols, rows int64, err error) {
 	return 80, 24, nil

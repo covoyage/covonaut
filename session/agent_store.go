@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -16,10 +17,12 @@ const threadThinkingEntryKind = "thread_thinking"
 const threadConfigEntryKind = "thread_config"
 
 type agentStateData struct {
-	Kind       string               `json:"kind"`
-	Status     agentcore.Status     `json:"status"`
-	Turn       int64                `json:"turn"`
-	TotalUsage agentcore.TokenUsage `json:"total_usage"`
+	Kind            string                     `json:"kind"`
+	Version         int                        `json:"version,omitempty"`
+	Status          agentcore.Status           `json:"status"`
+	Turn            int64                      `json:"turn"`
+	TotalUsage      agentcore.TokenUsage       `json:"total_usage"`
+	InterruptReason *agentcore.InterruptReason `json:"interrupt_reason,omitempty"`
 }
 
 type threadThinkingData struct {
@@ -83,10 +86,12 @@ func (s *AgentStore) Save(ctx context.Context, key string, snap agentcore.StateS
 	}
 
 	meta, err := json.Marshal(agentStateData{
-		Kind:       agentStateEntryKind,
-		Status:     snap.Status,
-		Turn:       snap.Turn,
-		TotalUsage: snap.TotalUsage,
+		Kind:            agentStateEntryKind,
+		Version:         snap.Version,
+		Status:          snap.Status,
+		Turn:            snap.Turn,
+		TotalUsage:      snap.TotalUsage,
+		InterruptReason: snap.InterruptReason,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal agent state: %w", err)
@@ -104,21 +109,7 @@ func (s *AgentStore) Load(ctx context.Context, key string) (agentcore.StateSnaps
 		return agentcore.StateSnapshot{}, fmt.Errorf("open agent session: %w", err)
 	}
 
-	snap := agentcore.StateSnapshot{
-		Messages: mgr.MessagesOnPath(),
-	}
-
-	if meta, ok := latestAgentState(mgr); ok {
-		snap.Status = meta.Status
-		snap.Turn = meta.Turn
-		snap.TotalUsage = meta.TotalUsage
-	} else if len(snap.Messages) > 0 {
-		snap.Status = agentcore.StatusFinished
-	} else {
-		snap.Status = agentcore.StatusIdle
-	}
-
-	return snap, nil
+	return agentStateFromManager(mgr), nil
 }
 
 func (s *AgentStore) Delete(ctx context.Context, key string) error {
@@ -198,12 +189,33 @@ func (s *AgentStore) GetThreadThinking(ctx context.Context, key string) (*agentc
 	return agentcore.CloneThinkingConfig(cfg.Thinking), cfg.Thinking != nil, nil
 }
 
-// SetThreadThinking persists a thread-level thinking override. Passing nil
-// clears the effective thread override while recording that reset in history.
+// SetThreadThinking persists a thread-level thinking override, merging it with
+// any existing thread CallConfig so other fields are preserved. Passing nil
+// clears the thinking override (and clears the whole config if no other fields remain).
 func (s *AgentStore) SetThreadThinking(ctx context.Context, key string, cfg *agentcore.ThinkingConfig) (*ThreadSnapshot, error) {
-	return s.SetThreadConfig(ctx, key, &agentcore.CallConfig{
-		Thinking: agentcore.CloneThinkingConfig(cfg),
-	})
+	existing, ok, err := s.GetThreadConfig(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		if !ok || existing == nil {
+			return s.SetThreadConfig(ctx, key, nil)
+		}
+		merged := agentcore.CloneCallConfig(existing)
+		merged.Thinking = nil
+		if merged.Model == "" && merged.ResponseFormat == nil && len(merged.Skills) == 0 {
+			return s.SetThreadConfig(ctx, key, nil)
+		}
+		return s.SetThreadConfig(ctx, key, merged)
+	}
+	var merged *agentcore.CallConfig
+	if ok && existing != nil {
+		merged = agentcore.CloneCallConfig(existing)
+	} else {
+		merged = &agentcore.CallConfig{}
+	}
+	merged.Thinking = agentcore.CloneThinkingConfig(cfg)
+	return s.SetThreadConfig(ctx, key, merged)
 }
 
 // CreateThread creates a new empty thread and returns its initial snapshot.
@@ -272,32 +284,44 @@ func (s *AgentStore) rewriteSession(ctx context.Context, prev *Manager, msgs []a
 	header := prev.Header()
 	threadCfg, threadCfgSet := latestThreadConfig(prev)
 
-	// Create the new session first (overwrites the old file in place),
-	// then purge the stale lock — this avoids the data-loss window that
-	// would exist if we deleted before creating.
-	mgr, err := s.sessions.Create(ctx, CreateOptions{
-		ID:            header.ID,
-		Cwd:           header.Cwd,
-		ParentSession: header.ParentSession,
-	})
+	filePath, err := s.sessions.safePath(header.ID)
 	if err != nil {
 		return nil, fmt.Errorf("recreate diverged session: %w", err)
 	}
 
-	// File already created — safe to purge the stale lock without a delete.
-	s.sessions.lockCleanup(header.ID)
-
+	// Build the replacement session in memory first, then atomically swap it
+	// onto disk via temp file + fsync + rename under the session lock so a
+	// crash or error never leaves a truncated session file behind.
+	newHeader := Header{
+		Type:          EntryHeader,
+		Version:       CurrentVersion,
+		ID:            header.ID,
+		Timestamp:     time.Now().Format(time.RFC3339),
+		Cwd:           header.Cwd,
+		ParentSession: header.ParentSession,
+	}
+	stage := newManager(newHeader, filePath, false)
 	for _, msg := range msgs {
-		if err := mgr.AppendMessage(ctx, msg); err != nil {
+		if err := stage.AppendMessage(ctx, msg); err != nil {
 			return nil, fmt.Errorf("rewrite session message: %w", err)
 		}
 	}
 	if threadCfgSet {
-		if err := appendThreadConfig(ctx, mgr, threadCfg); err != nil {
+		if err := appendThreadConfig(ctx, stage, threadCfg); err != nil {
 			return nil, err
 		}
 	}
-	return mgr, nil
+	stage.persist = true
+
+	lock, release := s.sessions.acquireSessionLock(header.ID)
+	lock.Lock()
+	err = stage.flushAll()
+	lock.Unlock()
+	release()
+	if err != nil {
+		return nil, fmt.Errorf("recreate diverged session: %w", err)
+	}
+	return stage, nil
 }
 
 func latestAgentState(mgr *Manager) (agentStateData, bool) {
@@ -337,9 +361,11 @@ func agentStateFromManager(mgr *Manager) agentcore.StateSnapshot {
 		Messages: mgr.MessagesOnPath(),
 	}
 	if meta, ok := latestAgentState(mgr); ok {
+		snap.Version = meta.Version
 		snap.Status = meta.Status
 		snap.Turn = meta.Turn
 		snap.TotalUsage = meta.TotalUsage
+		snap.InterruptReason = meta.InterruptReason
 	} else if len(snap.Messages) > 0 {
 		snap.Status = agentcore.StatusFinished
 	} else {
@@ -350,71 +376,9 @@ func agentStateFromManager(mgr *Manager) agentcore.StateSnapshot {
 
 func threadMessagesOnPath(mgr *Manager) []ThreadMessage {
 	mgr.mu.RLock()
-	defer mgr.mu.RUnlock()
-
 	path := mgr.pathToLeaf()
-	var transcript []ThreadMessage
-	var lastCompaction *CompactionData
-	var lastCompactionEntryID string
-
-	for _, entry := range path {
-		if entry.Type == EntryCompaction {
-			var cd CompactionData
-			if json.Unmarshal(entry.Data, &cd) == nil {
-				lastCompaction = &cd
-				lastCompactionEntryID = entry.ID
-			}
-		}
-	}
-
-	skipUntil := ""
-	if lastCompaction != nil {
-		skipUntil = lastCompaction.FirstKeptEntryID
-		transcript = append(transcript, ThreadMessage{
-			EntryID: lastCompactionEntryID,
-			Message: agentcore.Message{
-				Role:    agentcore.RoleSystem,
-				Content: lastCompaction.Summary,
-				Type:    agentcore.MessageTypeCompactionSummary,
-			},
-		})
-	}
-
-	skipping := skipUntil != ""
-	for _, entry := range path {
-		if skipping {
-			if entry.ID == skipUntil {
-				skipping = false
-			} else {
-				continue
-			}
-		}
-
-		switch entry.Type {
-		case EntryMessage:
-			var msg agentcore.Message
-			if json.Unmarshal(entry.Data, &msg) == nil {
-				transcript = append(transcript, ThreadMessage{
-					EntryID: entry.ID,
-					Message: msg,
-				})
-			}
-		case EntryBranchSummary:
-			var bs BranchSummaryData
-			if json.Unmarshal(entry.Data, &bs) == nil {
-				transcript = append(transcript, ThreadMessage{
-					EntryID: entry.ID,
-					Message: agentcore.Message{
-						Role:    agentcore.RoleSystem,
-						Content: bs.Summary,
-						Type:    agentcore.MessageTypeBranchSummary,
-					},
-				})
-			}
-		}
-	}
-
-	return transcript
+	mgr.mu.RUnlock()
+	return extractThreadMessages(path)
 }
 
 func messagesHavePrefix(full, prefix []agentcore.Message) bool {

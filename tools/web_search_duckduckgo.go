@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,10 +11,10 @@ import (
 	"github.com/PuerkitoBio/goquery"
 )
 
-func searchDuckDuckGo(client *http.Client, query string, count int) ([]SearchResult, error) {
+func searchDuckDuckGo(ctx context.Context, client *http.Client, query string, count int) ([]SearchResult, error) {
 	q := url.Values{}
 	q.Set("q", query)
-	req, err := http.NewRequest(http.MethodGet, "https://html.duckduckgo.com/html/?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://html.duckduckgo.com/html/?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +33,7 @@ func searchDuckDuckGo(client *http.Client, query string, count int) ([]SearchRes
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("duckduckgo search returned HTTP %d", resp.StatusCode)
 	}
-	return parseDuckDuckGoHTML(resp.Body, count)
+	return parseDuckDuckGoHTML(io.LimitReader(resp.Body, maxSearchResponseBytes), count)
 }
 
 func parseDuckDuckGoHTML(r io.Reader, count int) ([]SearchResult, error) {

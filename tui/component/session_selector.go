@@ -340,11 +340,16 @@ func (s *SessionSelector) endFocus() {
 func (s *SessionSelector) handleRenameInput(data string) {
 	if terminal.MatchesKey(data, "enter") {
 		s.mu.RLock()
-		item := *s.renameItem
+		renameItem := s.renameItem
+		onRename := s.onRename
+		var item SessionItem
+		if renameItem != nil {
+			item = *renameItem
+		}
 		buf := s.renameBuf
 		s.mu.RUnlock()
-		if buf != "" && s.onRename != nil {
-			go s.onRename(item, buf)
+		if buf != "" && renameItem != nil && onRename != nil {
+			go onRename(item, buf)
 		}
 		s.endRename()
 		return

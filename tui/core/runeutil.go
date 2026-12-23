@@ -1,6 +1,10 @@
 package core
 
-import "unicode"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // ---------------------------------------------------------------------------
 // Rune utility functions shared by Input and Editor components.
@@ -109,4 +113,100 @@ func FindWordBoundaryRight(runes []rune, cursor int64) int64 {
 		i++
 	}
 	return i
+}
+
+// SanitizeText strips all ANSI/escape sequences (including SGR) and dangerous
+// C0/C1 control characters (keeping only '\t' and '\n') from untrusted text.
+func SanitizeText(s string) string {
+	return sanitizeString(s, false)
+}
+
+// SanitizePreserveSGR strips non-SGR escape sequences (OSC, APC, DCS, PM, SOS,
+// non-SGR CSI, two-byte escapes, lone ESC) and dangerous C0/C1 control
+// characters (keeping '\t' and '\n'), while preserving valid SGR sequences.
+func SanitizePreserveSGR(s string) string {
+	return sanitizeString(s, true)
+}
+
+func sanitizeString(s string, keepSGR bool) string {
+	if s == "" {
+		return s
+	}
+	// Fast path when no ESC or control bytes exist.
+	needsWork := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == 0x1B || b == 0x7F || (b < 0x20 && b != '\t' && b != '\n') || b >= 0x80 {
+			if b >= 0x80 && b < 0xC2 {
+				needsWork = true
+				break
+			}
+			if b == 0xC2 {
+				needsWork = true
+				break
+			}
+			if b < 0x80 {
+				needsWork = true
+				break
+			}
+		}
+	}
+	if !needsWork {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == 0x1B {
+			adv := SkipAnsiSeq(s, i)
+			if adv == 0 {
+				// Skip lone or unterminated escape introducer.
+				i++
+				continue
+			}
+			if keepSGR && isValidSGRParams(s, i, adv) {
+				b.WriteString(s[i : i+adv])
+			}
+			i += adv
+			continue
+		}
+		if c == 0x7F || (c < 0x20 && c != '\t' && c != '\n') {
+			i++
+			continue
+		}
+		if c < 0x80 {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size <= 1 {
+			i++
+			continue
+		}
+		// Strip C1 controls (0x80..0x9F), including 8-bit CSI/OSC/APC/DCS/PM/SOS.
+		if r >= 0x80 && r <= 0x9F {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+func isValidSGRParams(s string, i, adv int) bool {
+	if !isSGRSequence(s, i, adv) {
+		return false
+	}
+	for j := i + 2; j < i+adv-1; j++ {
+		ch := s[j]
+		if !((ch >= '0' && ch <= '9') || ch == ';' || ch == ':') {
+			return false
+		}
+	}
+	return true
 }

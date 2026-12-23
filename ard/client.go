@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
+	"golang.org/x/net/html"
 	"io"
 	"mime"
 	"net"
@@ -13,8 +15,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"golang.org/x/net/html"
 )
 
 type NetworkPolicy struct {
@@ -67,7 +67,17 @@ func NewClient(config ClientConfig) *Client {
 		if err := client.checkURL(request.URL); err != nil {
 			return err
 		}
+		prior := request.Header.Clone()
 		request.Header = client.headers(request.URL)
+		if len(via) > 0 && urlOrigin(via[len(via)-1].URL) == urlOrigin(request.URL) {
+			for key, values := range prior {
+				if _, set := request.Header[key]; !set {
+					request.Header[key] = values
+				}
+			}
+		} else {
+			util.StripAuthHeaders(request.Header)
+		}
 		request.Header.Set("Accept", via[0].Header.Get("Accept"))
 		if request.Body != nil {
 			request.Header.Set("Content-Type", via[0].Header.Get("Content-Type"))
@@ -106,7 +116,10 @@ func (client *Client) checkURL(target *url.URL) error {
 			return fmt.Errorf("ard: host %q is not allowed", target.Hostname())
 		}
 	}
-	if address, err := netip.ParseAddr(target.Hostname()); err == nil && !client.allowedIP(address) {
+	if addr, ok := util.ParseIPOrLegacy(target.Hostname()); ok && !client.allowedIP(addr) {
+		return fmt.Errorf("ard: non-public address is forbidden")
+	}
+	if !client.config.Policy.AllowPrivate && util.IsLocalHostname(target.Hostname()) {
 		return fmt.Errorf("ard: non-public address is forbidden")
 	}
 	return nil
@@ -120,15 +133,7 @@ func (client *Client) allowedIP(address netip.Addr) bool {
 	if client.config.Policy.AllowPrivate {
 		return true
 	}
-	if !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
-		return false
-	}
-	for _, raw := range []string{"100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4", "2001::/32", "2002::/16", "64:ff9b::/96", "64:ff9b:1::/48"} {
-		if netip.MustParsePrefix(raw).Contains(address) {
-			return false
-		}
-	}
-	return true
+	return util.IsPublicIP(address)
 }
 
 func (client *Client) dial(ctx context.Context, network, address string) (net.Conn, error) {
@@ -320,11 +325,15 @@ func (client *Client) Discover(ctx context.Context, origin string) (*Manifest, e
 		if err != nil {
 			return nil, err
 		}
+		if len(manifest.Entries)+len(linked.Entries) > client.config.MaxEntries {
+			return nil, fmt.Errorf("ard: too many entries")
+		}
 		manifest.Entries = append(manifest.Entries, linked.Entries...)
 	}
 	inlineEntries := 0
+	sharedBudget := 16
 	for _, script := range inline {
-		processor := ContextProcessor{Client: client, BaseURL: finalURL}
+		processor := ContextProcessor{Client: client, BaseURL: finalURL, remainingBudget: &sharedBudget}
 		nodes, err := processor.ExpandDocument(ctx, script)
 		if err != nil {
 			if ctx.Err() != nil {

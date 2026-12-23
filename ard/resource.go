@@ -53,11 +53,14 @@ func (client *Client) ResolveResource(ctx context.Context, entry Entry, config R
 	if err := authorize(ctx, config.Authorize, entry, "describe", entry.URL); err != nil {
 		return nil, err
 	}
-	core, err := (ContextProcessor{Client: client}).Core(ctx, entry)
+	processor := ContextProcessor{Client: client, Authorize: func(ctx context.Context, target string) error {
+		return authorize(ctx, config.Authorize, entry, "describe", target)
+	}}
+	core, err := processor.Core(ctx, entry)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := (ContextProcessor{Client: client}).validateCore(ctx, core); err != nil {
+	if _, err := processor.validateCore(ctx, core); err != nil {
 		return nil, err
 	}
 	if core.Identifier != entry.Identifier || core.URL != entry.URL || core.Type != entry.Type {
@@ -119,11 +122,14 @@ func (client *Client) DescribeSkill(ctx context.Context, entry Entry, approval A
 	if err := authorize(ctx, approval, entry, "describe", entry.URL); err != nil {
 		return "", err
 	}
-	core, err := (ContextProcessor{Client: client}).Core(ctx, entry)
+	processor := ContextProcessor{Client: client, Authorize: func(ctx context.Context, target string) error {
+		return authorize(ctx, approval, entry, "describe", target)
+	}}
+	core, err := processor.Core(ctx, entry)
 	if err != nil {
 		return "", err
 	}
-	if _, err := (ContextProcessor{Client: client}).validateCore(ctx, core); err != nil {
+	if _, err := processor.validateCore(ctx, core); err != nil {
 		return "", err
 	}
 	mediaType, _, _ := mime.ParseMediaType(core.Type)
@@ -153,7 +159,7 @@ func (client *Client) ConnectA2A(ctx context.Context, resource *ResolvedResource
 	if err := authorize(ctx, approval, resource.Entry, "connect", resource.Endpoint.URL); err != nil {
 		return nil, err
 	}
-	options := []a2a.ClientOption{a2a.WithHTTPClient(client.authorizedHTTPClient(resource.Entry, approval, true))}
+	options := []a2a.ClientOption{a2a.WithHTTPClient(client.streamingHTTPClient(resource.Entry, approval))}
 	if resource.Endpoint.Binding == "HTTP+JSON" {
 		options = append(options, a2a.WithRESTTransport())
 	}
@@ -171,12 +177,28 @@ func (client *Client) ConnectMCP(ctx context.Context, resource *ResolvedResource
 	if err := authorize(ctx, approval, resource.Entry, "connect", resource.Endpoint.URL); err != nil {
 		return nil, err
 	}
-	config.Endpoint, config.Client = resource.Endpoint.URL, client.authorizedHTTPClient(resource.Entry, approval, true)
+	config.Endpoint, config.Client = resource.Endpoint.URL, client.streamingHTTPClient(resource.Entry, approval)
 	return mcp.NewHTTPClient(ctx, config)
 }
 
 func (client *Client) executionHTTPClient() *http.Client {
 	return &http.Client{Transport: &executionTransport{client: client}, Timeout: client.config.Timeout, CheckRedirect: client.http.CheckRedirect}
+}
+
+// streamingHTTPClient returns an HTTP client suitable for long-lived SSE/MCP
+// transports: no whole-request timeout and no total body size cap, while still
+// enforcing SSRF checks, DNS pinning, per-origin headers, and redirect auth.
+func (client *Client) streamingHTTPClient(entry Entry, approval AuthorizeFunc) *http.Client {
+	configured := *client.http
+	configured.Timeout = 0
+	configured.Transport = &executionTransport{client: client, unbounded: true}
+	configured.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if err := client.http.CheckRedirect(request, via); err != nil {
+			return err
+		}
+		return authorize(request.Context(), approval, entry, "connect", request.URL.String())
+	}
+	return &configured
 }
 
 func (client *Client) authorizedHTTPClient(entry Entry, approval AuthorizeFunc, execute bool) *http.Client {
@@ -195,7 +217,10 @@ func (client *Client) authorizedHTTPClient(entry Entry, approval AuthorizeFunc, 
 	return &configured
 }
 
-type executionTransport struct{ client *Client }
+type executionTransport struct {
+	client    *Client
+	unbounded bool
+}
 
 func (transport *executionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if err := transport.client.checkURL(request.URL); err != nil {
@@ -208,6 +233,9 @@ func (transport *executionTransport) RoundTrip(request *http.Request) (*http.Res
 	response, err := transport.client.transport.RoundTrip(request)
 	if err != nil {
 		return nil, err
+	}
+	if transport.unbounded {
+		return response, nil
 	}
 	limit := transport.client.config.MaxExecutionResponseBytes
 	if limit <= 0 {

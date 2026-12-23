@@ -37,7 +37,7 @@ func NewProgressBar(total, width int64) *ProgressBar {
 	}
 }
 
-func (p *ProgressBar) SetLabel(label string) { p.mu.Lock(); p.label = label; p.mu.Unlock() }
+func (p *ProgressBar) SetLabel(label string)  { p.mu.Lock(); p.label = label; p.mu.Unlock() }
 func (p *ProgressBar) SetStyle(s theme.Style) { p.mu.Lock(); p.style = s; p.mu.Unlock() }
 func (p *ProgressBar) SetWriter(w io.Writer)  { p.mu.Lock(); p.writer = w; p.mu.Unlock() }
 
@@ -82,7 +82,14 @@ func (p *ProgressBar) render() {
 
 	pal := theme.CurrentPalette()
 
+	if p.total <= 0 || p.current < 0 {
+		fmt.Fprintf(p.writer, "\r")
+		return
+	}
 	ratio := float64(p.current) / float64(p.total)
+	if ratio > 1 {
+		ratio = 1
+	}
 	filled := int(ratio * float64(p.width))
 	if filled > int(p.width) {
 		filled = int(p.width)
@@ -139,11 +146,38 @@ func (d *TokenUsageDisplay) RenderDetailed(prompt, completion, total int64, mode
 	pal := theme.CurrentPalette()
 	maxWidth := int64(50)
 	maxBar := maxWidth - 2
+	if total <= 0 {
+		total = prompt + completion
+	}
+	if total <= 0 {
+		total = 1
+	}
+	if prompt < 0 {
+		prompt = 0
+	}
+	if completion < 0 {
+		completion = 0
+	}
 	promptRatio := float64(prompt) / float64(total)
 	completionRatio := float64(completion) / float64(total)
+	if promptRatio > 1 {
+		promptRatio = 1
+	}
+	if completionRatio > 1 {
+		completionRatio = 1
+	}
 
 	promptBar := int(promptRatio * float64(maxBar))
 	completionBar := int(completionRatio * float64(maxBar))
+	if promptBar < 0 {
+		promptBar = 0
+	}
+	if promptBar > int(maxBar) {
+		promptBar = int(maxBar)
+	}
+	if completionBar < 0 {
+		completionBar = 0
+	}
 	if promptBar+completionBar > int(maxBar) {
 		completionBar = int(maxBar) - promptBar
 	}

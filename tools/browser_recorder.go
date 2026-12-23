@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 type CDPRecorder struct {
 	mu          sync.Mutex
 	isRecording bool
+	browserCtx  context.Context
 	ctx         context.Context
 	cancel      context.CancelFunc
 	outputPath  string
@@ -43,10 +45,16 @@ func (r *CDPRecorder) StartRecording(ctx context.Context, sessionID string, brow
 		return fmt.Errorf("failed to create recording dir: %w", err)
 	}
 
-	filename := fmt.Sprintf("recording_%s_%d.webm", sessionID, time.Now().Unix())
-	filepath := filepath.Join(r.outputPath, filename)
+	safeID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, sessionID)
+	filename := fmt.Sprintf("recording_%s_%d.webm", safeID, time.Now().Unix())
+	outPath := filepath.Join(r.outputPath, filename)
 
-	f, err := os.Create(filepath)
+	f, err := os.Create(outPath)
 	if err != nil {
 		return fmt.Errorf("failed to create recording file: %w", err)
 	}
@@ -58,6 +66,7 @@ func (r *CDPRecorder) StartRecording(ctx context.Context, sessionID string, brow
 	r.isRecording = true
 	r.frameCount = 0
 	r.startedAt = time.Now()
+	r.browserCtx = browserCtx
 	r.ctx = recCtx
 	r.cancel = recCancel
 
@@ -68,35 +77,36 @@ func (r *CDPRecorder) StartRecording(ctx context.Context, sessionID string, brow
 
 func (r *CDPRecorder) captureFrames(ctx context.Context) {
 	chromedp.ListenTarget(ctx, func(ev any) {
-		if !r.isRecording {
+		if ctx.Err() != nil {
+			return
+		}
+		e, ok := ev.(*page.EventScreencastFrame)
+		if !ok {
 			return
 		}
 
-		switch e := ev.(type) {
-		case *page.EventScreencastFrame:
-			r.mu.Lock()
-			if !r.isRecording {
-				r.mu.Unlock()
-				return
-			}
-
-			data, err := base64.StdEncoding.DecodeString(e.Data)
-			if err != nil {
-				r.mu.Unlock()
-				return
-			}
-
-			if _, err := r.webmFile.Write(data); err != nil {
-				r.mu.Unlock()
-				return
-			}
-
-			r.frameCount++
+		r.mu.Lock()
+		if !r.isRecording || r.webmFile == nil {
 			r.mu.Unlock()
+			return
+		}
 
-			if err := page.ScreencastFrameAck(e.SessionID).Do(ctx); err != nil {
-				return
-			}
+		data, err := base64.StdEncoding.DecodeString(e.Data)
+		if err != nil {
+			r.mu.Unlock()
+			return
+		}
+
+		if _, err := r.webmFile.Write(data); err != nil {
+			r.mu.Unlock()
+			return
+		}
+
+		r.frameCount++
+		r.mu.Unlock()
+
+		if err := page.ScreencastFrameAck(e.SessionID).Do(ctx); err != nil {
+			return
 		}
 	})
 
@@ -109,29 +119,41 @@ func (r *CDPRecorder) captureFrames(ctx context.Context) {
 	}
 
 	<-ctx.Done()
-
-	page.StopScreencast().Do(ctx)
 }
 
 func (r *CDPRecorder) StopRecording() (string, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if !r.isRecording {
+		r.mu.Unlock()
 		return "", fmt.Errorf("not recording")
 	}
 
-	if r.cancel != nil {
-		r.cancel()
-	}
-
 	r.isRecording = false
+	browserCtx := r.browserCtx
+	cancel := r.cancel
+	f := r.webmFile
+	r.browserCtx = nil
+	r.ctx = nil
+	r.cancel = nil
+	r.webmFile = nil
+	r.mu.Unlock()
 
-	if r.webmFile != nil {
-		r.webmFile.Close()
+	if browserCtx != nil && browserCtx.Err() == nil {
+		stopCtx, stopCancel := context.WithTimeout(browserCtx, 2*time.Second)
+		_ = page.StopScreencast().Do(stopCtx)
+		stopCancel()
 	}
 
-	outputPath := r.webmFile.Name()
+	if cancel != nil {
+		cancel()
+	}
+
+	outputPath := ""
+	if f != nil {
+		outputPath = f.Name()
+		_ = f.Close()
+	}
+
 	return outputPath, nil
 }
 

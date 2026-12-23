@@ -2,9 +2,11 @@ package agentcore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const compactionSystemPrompt = `You are a conversation summarizer. Create a concise summary of the provided conversation that preserves all important context needed to continue the conversation.
@@ -84,13 +86,17 @@ func contentLengthForBudget(rawContent any) int64 {
 }
 
 func shouldCompact(msgs []Message, toolDefs []ToolDefinition, contextWindow int64, reserveTokens int64, threshold float64, autoCompactLimit int64, compState *compactionState) bool {
+	return shouldCompactWithAntiThrash(msgs, toolDefs, contextWindow, reserveTokens, threshold, autoCompactLimit, compState, true)
+}
+
+func shouldCompactWithAntiThrash(msgs []Message, toolDefs []ToolDefinition, contextWindow int64, reserveTokens int64, threshold float64, autoCompactLimit int64, compState *compactionState, antiThrash bool) bool {
 	if contextWindow <= 0 {
 		return false
 	}
 	if compState != nil && time.Now().Before(compState.summaryFailureCooldown) {
 		return false
 	}
-	if compState != nil && compState.ineffectiveCompactions >= 2 {
+	if antiThrash && compState != nil && compState.ineffectiveCompactions >= 2 {
 		return false
 	}
 	estimated := EstimateMessagesTokens(msgs) + EstimateToolDefinitionsTokens(toolDefs)
@@ -196,6 +202,21 @@ func findTailCutByTokens(msgs []Message, headProtect int64, tailTokenBudget int6
 	return alignBoundaryForward(msgs, tailStart)
 }
 
+// truncateUTF8 trims s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 func pruneOldToolResults(msgs []Message, protectTailCount int) ([]Message, int) {
 	if len(msgs) == 0 {
 		return msgs, 0
@@ -218,14 +239,14 @@ func pruneOldToolResults(msgs []Message, protectTailCount int) ([]Message, int) 
 			seenToolResults[toolName] = append(seenToolResults[toolName], i)
 
 			if len(result[i].Content) > 2000 {
-				result[i].Content = result[i].Content[:2000] + "...[truncated]"
+				result[i].Content = truncateUTF8(result[i].Content, 2000) + "...[truncated]"
 			}
 		}
 
 		if result[i].Role == RoleAssistant && len(result[i].ToolCalls) > 0 {
 			for j := range result[i].ToolCalls {
 				if len(result[i].ToolCalls[j].Arguments) > 1000 {
-					result[i].ToolCalls[j].Arguments = result[i].ToolCalls[j].Arguments[:1000] + "...[truncated]"
+					result[i].ToolCalls[j].Arguments = truncateUTF8(result[i].ToolCalls[j].Arguments, 1000) + "...[truncated]"
 				}
 			}
 		}
@@ -382,6 +403,10 @@ func buildCompactionTranscript(turns []Message, maxTokens int64) string {
 func runCompaction(ctx context.Context, provider Provider, model string, state *AgentState, keepRecentTokens int64, structured bool, protectFirstN int, focusTopic string, compState *compactionState, compressionModel string, compressionProvider Provider, compressionBaseURL string, compressionAPIKey string, contextWindow int64) (int64, error) {
 	msgs := state.Messages()
 
+	if keepRecentTokens <= 0 {
+		keepRecentTokens = 2000
+	}
+
 	nMessages := len(msgs)
 	headProtect := int64(protectFirstN)
 	if headProtect <= 0 {
@@ -398,9 +423,20 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		msgs = state.Messages()
 	}
 
-	compressStart := int64(0)
+	systemEnd := int64(0)
 	if len(msgs) > 0 && msgs[0].Role == RoleSystem {
-		compressStart = 1
+		systemEnd = 1
+	}
+	compressStart := systemEnd
+	nonSystemSeen := int64(0)
+	for i := systemEnd; i < int64(len(msgs)); i++ {
+		if msgs[i].Role != RoleSystem {
+			nonSystemSeen++
+			if nonSystemSeen >= headProtect {
+				compressStart = i + 1
+				break
+			}
+		}
 	}
 	compressStart = alignBoundaryForward(msgs, compressStart)
 
@@ -414,16 +450,13 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 			targetTokens = summaryTokensCeiling
 		}
 	}
-	compressEnd := findTailCutByTokens(msgs, headProtect, keepRecentTokens)
+	compressEnd := findTailCutByTokens(msgs, compressStart, keepRecentTokens)
 
 	if compressStart >= compressEnd {
 		return 0, nil
 	}
 
-	summarySearchStart := int64(0)
-	if len(msgs) > 0 && msgs[0].Role == RoleSystem {
-		summarySearchStart = 1
-	}
+	summarySearchStart := systemEnd
 	summaryIdx, summaryBody := findLatestContextSummary(msgs, summarySearchStart, compressEnd)
 
 	var turnsToSummarize []Message
@@ -496,6 +529,9 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 	}
 	if compressionModel != "" {
 		compModel = compressionModel
+	}
+	if compProvider == nil {
+		return 0, errors.New("compaction: provider is nil")
 	}
 
 	summaryReq := &ProviderRequest{
@@ -570,10 +606,6 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		}
 	} else {
 		summaryContent = resp.Content
-		if compState != nil {
-			compState.previousSummary = summaryContent
-			compState.lastSummaryError = ""
-		}
 	}
 
 	var summaryMsg Message
@@ -599,6 +631,10 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 				Type:    MessageTypeCompactionSummary,
 			}
 		} else {
+			if compState != nil {
+				compState.previousSummary = summaryContent
+				compState.lastSummaryError = ""
+			}
 			readable := sum.ToReadableSummary()
 			meta := sum.MarshalJSONMetadata()
 			summaryMsg = Message{
@@ -609,6 +645,15 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 			}
 		}
 	} else {
+		if !summaryFailed {
+			if compState != nil {
+				compState.previousSummary = summaryContent
+				compState.lastSummaryError = ""
+			}
+			if !strings.Contains(summaryContent, compactionSummaryPrefix) {
+				summaryContent = fmt.Sprintf("%s\n%s%s", compactionSummaryPrefix, summaryContent, compactionSummaryEndMarker)
+			}
+		}
 		summaryMsg = Message{
 			Role:    RoleSystem,
 			Content: summaryContent,
@@ -632,9 +677,12 @@ func runCompaction(ctx context.Context, provider Provider, model string, state *
 		systemMsg = &sysCopy
 	}
 
-	compressed := make([]Message, 0, int64(nMessages)-compressEnd+3)
+	compressed := make([]Message, 0, compressStart+int64(nMessages)-compressEnd+2)
 	if systemMsg != nil {
 		compressed = append(compressed, *systemMsg)
+	}
+	if compressStart > systemEnd {
+		compressed = append(compressed, msgs[systemEnd:compressStart]...)
 	}
 	compressed = append(compressed, summaryMsg)
 	compressed = append(compressed, Message{

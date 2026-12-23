@@ -1,13 +1,14 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 )
 
-func searchGeminiGrounding(client *http.Client, query string, count int, apiKey string, cfg *WebSearchToolConfig) ([]SearchResult, error) {
+func searchGeminiGrounding(ctx context.Context, client *http.Client, query string, count int, apiKey string, cfg *WebSearchToolConfig) ([]SearchResult, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("gemini API key not configured")
 	}
@@ -28,7 +29,7 @@ func searchGeminiGrounding(client *http.Client, query string, count int, apiKey 
 	}
 	payload, _ := json.Marshal(body)
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(string(payload)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(payload)))
 	if err != nil {
 		return nil, err
 	}

@@ -248,18 +248,23 @@ func (f *failingTerminal) Start(func([]byte), func()) error {
 	f.started = true
 	return nil
 }
-func (f *failingTerminal) Stop() error                 { f.mu.Lock(); f.started = false; f.mu.Unlock(); return f.stopErr }
-func (f *failingTerminal) Write([]byte) (int, error)   { return 0, nil }
-func (f *failingTerminal) Size() (int64, int64)        { return 80, 24 }
-func (f *failingTerminal) HideCursor()                 {}
-func (f *failingTerminal) ShowCursor()                 {}
-func (f *failingTerminal) ClearLine()                  {}
-func (f *failingTerminal) ClearFromCursor()            {}
-func (f *failingTerminal) ClearScreen()                {}
-func (f *failingTerminal) MoveBy(int64)                {}
-func (f *failingTerminal) MoveTo(int64, int64)         {}
-func (f *failingTerminal) PushKittyKeyboard()          {}
-func (f *failingTerminal) PopKittyKeyboard()           {}
+func (f *failingTerminal) Stop() error {
+	f.mu.Lock()
+	f.started = false
+	f.mu.Unlock()
+	return f.stopErr
+}
+func (f *failingTerminal) Write([]byte) (int, error) { return 0, nil }
+func (f *failingTerminal) Size() (int64, int64)      { return 80, 24 }
+func (f *failingTerminal) HideCursor()               {}
+func (f *failingTerminal) ShowCursor()               {}
+func (f *failingTerminal) ClearLine()                {}
+func (f *failingTerminal) ClearFromCursor()          {}
+func (f *failingTerminal) ClearScreen()              {}
+func (f *failingTerminal) MoveBy(int64)              {}
+func (f *failingTerminal) MoveTo(int64, int64)       {}
+func (f *failingTerminal) PushKittyKeyboard()        {}
+func (f *failingTerminal) PopKittyKeyboard()         {}
 
 // TestStopReturnsTerminalStopError verifies #2: Stop surfaces the error
 // from the underlying terminal's Stop, rather than silently swallowing it.

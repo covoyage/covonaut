@@ -533,3 +533,111 @@ func TestProviderComplete_BuildExtraBody(t *testing.T) {
 		t.Fatalf("effort = %#v", reasoning["effort"])
 	}
 }
+
+func TestProviderStream_InterleavedParallelToolCalls(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"f0","arguments":"{\"a\":"}}]}}]}`,
+			``,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"b\":2}"}}]}}]}`,
+			``,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n")))
+	}))
+	defer srv.Close()
+
+	provider := New(Config{APIKey: "k", BaseURL: srv.URL, Client: srv.Client()})
+	ch, err := provider.Stream(context.Background(), &agentcore.ProviderRequest{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocks []agentcore.ContentBlock
+	for sd := range ch {
+		if sd.Err != nil {
+			t.Fatal(sd.Err)
+		}
+		blocks = agentcore.MergeContentBlocks(blocks, sd.Blocks...)
+	}
+	if len(blocks) != 3 {
+		t.Fatalf("expected 3 separate tool call blocks for interleaved deltas, got %+v", blocks)
+	}
+	if blocks[0].ToolCallID != "c0" || blocks[0].Name != "f0" || blocks[0].Arguments != `{"a":` {
+		t.Fatalf("blocks[0] = %+v", blocks[0])
+	}
+	if blocks[1].ToolCallID != "c1" || blocks[1].Name != "f1" || blocks[1].Arguments != `{"b":2}` {
+		t.Fatalf("blocks[1] = %+v", blocks[1])
+	}
+	if blocks[2].ToolCallID != "c0" || blocks[2].Name != "f0" || blocks[2].Arguments != `1}` {
+		t.Fatalf("blocks[2] = %+v", blocks[2])
+	}
+}
+
+func TestToMessages_MovesToolImagesToUserMessage(t *testing.T) {
+	msgs := ToMessages([]agentcore.Message{
+		{Role: agentcore.RoleAssistant, ToolCalls: []agentcore.ToolCall{{ID: "c1", Name: "shot", Arguments: "{}"}, {ID: "c2", Name: "txt", Arguments: "{}"}}},
+		{
+			Role:       agentcore.RoleTool,
+			ToolCallID: "c1",
+			Content:    "captured",
+			Blocks:     []agentcore.ContentBlock{{Kind: agentcore.BlockKindImage, URL: "data:image/png;base64,aGVsbG8="}},
+		},
+		{Role: agentcore.RoleTool, ToolCallID: "c2", Content: "done"},
+		{Role: agentcore.RoleUser, Content: "next"},
+	})
+	if len(msgs) != 5 {
+		t.Fatalf("len = %d, want 5: %+v", len(msgs), msgs)
+	}
+	if msgs[1].Role != "tool" || msgs[1].Content != "captured" {
+		t.Fatalf("msgs[1] = %+v", msgs[1])
+	}
+	if msgs[2].Role != "tool" || msgs[2].Content != "done" {
+		t.Fatalf("msgs[2] = %+v", msgs[2])
+	}
+	if msgs[3].Role != "user" {
+		t.Fatalf("msgs[3] = %+v", msgs[3])
+	}
+	parts, ok := msgs[3].Content.([]chatContentPart)
+	if !ok || len(parts) != 1 || parts[0].Type != "image_url" {
+		t.Fatalf("msgs[3].Content = %#v", msgs[3].Content)
+	}
+}
+
+func TestProviderComplete_HeadersAndMidStreamError(t *testing.T) {
+	var gotAuth, gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\n"))
+	}))
+	defer srv.Close()
+
+	provider := New(Config{
+		BaseURL:      srv.URL,
+		Client:       srv.Client(),
+		ExtraHeaders: map[string]string{"content-type": "text/plain"},
+	})
+	ch, err := provider.Stream(context.Background(), &agentcore.ProviderRequest{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for sd := range ch {
+		if sd.Err != nil {
+			gotErr = sd.Err
+		}
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header when APIKey is empty, got %q", gotAuth)
+	}
+	if gotCT != "application/json" {
+		t.Fatalf("Content-Type overridden to %q", gotCT)
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "slow down") {
+		t.Fatalf("gotErr = %v", gotErr)
+	}
+}

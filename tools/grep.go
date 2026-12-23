@@ -126,9 +126,16 @@ func NewGrepTool(cwd string, cfg *GrepToolConfig) *agentcore.Tool {
 				limit = *input.Limit
 			}
 
-			// Try ripgrep first.
-			if rgPath, err := exec.LookPath("rg"); err == nil {
-				return runRipgrep(ctx, rgPath, searchPath, input, limit, isDir, cfg)
+			if input.Context < 0 {
+				input.Context = 0
+			}
+
+			// Honor custom GrepOperations (e.g. remote/mocked backends) by only
+			// invoking local ripgrep for DefaultGrepOperations.
+			if _, isDefault := cfg.Operations.(DefaultGrepOperations); isDefault {
+				if rgPath, err := exec.LookPath("rg"); err == nil {
+					return runRipgrep(ctx, rgPath, searchPath, input, limit, isDir, cfg)
+				}
 			}
 
 			// Fallback to Go regexp.
@@ -148,7 +155,7 @@ func runRipgrep(ctx context.Context, rgPath, searchPath string, input GrepToolIn
 	if input.Glob != "" {
 		args = append(args, "--glob", input.Glob)
 	}
-	args = append(args, input.Pattern, searchPath)
+	args = append(args, "--", input.Pattern, searchPath)
 
 	cmd := exec.CommandContext(ctx, rgPath, args...)
 	stdout, err := cmd.StdoutPipe()
@@ -165,10 +172,19 @@ func runRipgrep(ctx context.Context, rgPath, searchPath string, input GrepToolIn
 		lineNum  int
 	}
 	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	matchCount := 0
+	stoppedEarly := false
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			stoppedEarly = true
+			break
+		}
 		if matchCount >= limit {
-			cmd.Process.Kill()
+			stoppedEarly = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
 			break
 		}
 		var event map[string]any
@@ -182,7 +198,11 @@ func runRipgrep(ctx context.Context, rgPath, searchPath string, input GrepToolIn
 		if !ok {
 			continue
 		}
-		pathText, _ := data["path"].(map[string]any)["text"].(string)
+		pathObj, ok := data["path"].(map[string]any)
+		if !ok {
+			continue
+		}
+		pathText, _ := pathObj["text"].(string)
 		lineNum, _ := data["line_number"].(float64)
 		if pathText != "" {
 			matches = append(matches, struct {
@@ -192,8 +212,14 @@ func runRipgrep(ctx context.Context, rgPath, searchPath string, input GrepToolIn
 			matchCount++
 		}
 	}
-
-	cmd.Wait()
+	scanErr := scanner.Err()
+	_ = cmd.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !stoppedEarly && scanErr != nil && len(matches) == 0 {
+		return resultErrf("ripgrep output error: %w", scanErr)
+	}
 
 	if len(matches) == 0 {
 		return result("No matches found", nil)
@@ -228,7 +254,13 @@ func runGoGrep(ctx context.Context, searchPath string, input GrepToolInput, limi
 	matchCount := 0
 	if isDir {
 		filepath.WalkDir(searchPath, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return filepath.SkipAll
+			}
+			if d.IsDir() {
 				return nil
 			}
 			if input.Glob != "" {
@@ -243,6 +275,9 @@ func runGoGrep(ctx context.Context, searchPath string, input GrepToolInput, limi
 			}
 			lines := strings.Split(content, "\n")
 			for i, line := range lines {
+				if ctx.Err() != nil {
+					return filepath.SkipAll
+				}
 				if matchCount >= limit {
 					return filepath.SkipAll
 				}
@@ -256,6 +291,9 @@ func runGoGrep(ctx context.Context, searchPath string, input GrepToolInput, limi
 			}
 			return nil
 		})
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	} else {
 		content, err := cfg.Operations.ReadFile(searchPath)
 		if err != nil {
@@ -263,6 +301,9 @@ func runGoGrep(ctx context.Context, searchPath string, input GrepToolInput, limi
 		}
 		lines := strings.Split(content, "\n")
 		for i, line := range lines {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if matchCount >= limit {
 				break
 			}
@@ -283,6 +324,11 @@ func runGoGrep(ctx context.Context, searchPath string, input GrepToolInput, limi
 	return formatGrepMatches(matches, searchPath, input, limit, isDir, cfg)
 }
 
+const (
+	maxGrepCacheFiles = 32
+	maxGrepCacheBytes = 8 * 1024 * 1024
+)
+
 func formatGrepMatches(matches []struct {
 	filePath string
 	lineNum  int
@@ -297,6 +343,7 @@ func formatGrepMatches(matches []struct {
 		matches = matches[:limit]
 	}
 	fileCache := make(map[string][]string)
+	cachedBytes := 0
 	getLines := func(filePath string) []string {
 		lines, ok := fileCache[filePath]
 		if !ok {
@@ -305,7 +352,10 @@ func formatGrepMatches(matches []struct {
 				return nil
 			}
 			lines = strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-			fileCache[filePath] = lines
+			if len(fileCache) < maxGrepCacheFiles && cachedBytes+len(content) <= maxGrepCacheBytes {
+				fileCache[filePath] = lines
+				cachedBytes += len(content)
+			}
 		}
 		return lines
 	}

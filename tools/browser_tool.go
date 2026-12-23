@@ -877,19 +877,28 @@ func newBrowserTool(cfg *BrowserToolConfig) (*agentcore.Tool, *BrowserManager) {
 				if input.CDPMethod == "" {
 					return nil, fmt.Errorf("cdp_method is required for action=cdp")
 				}
+				if !validCDPMethod(input.CDPMethod) {
+					return nil, fmt.Errorf("invalid cdp_method %q", input.CDPMethod)
+				}
 				session.mu.Lock()
 				session.lastActivity = time.Now()
 				session.mu.Unlock()
 
 				var cdpResult interface{}
-				err := chromedp.Run(ctx,
+				paramsJSON := cdpParamsToJSON(input.CDPParams)
+				methodJSON, _ := json.Marshal(input.CDPMethod)
+				runCtx := session.ctx
+				if runCtx == nil {
+					runCtx = ctx
+				}
+				err := chromedp.Run(runCtx,
 					chromedp.ActionFunc(func(ctx context.Context) error {
 						return chromedp.Evaluate(fmt.Sprintf(`
 							(async () => {
-								const result = await chrome.send('%s', %s);
+								const result = await chrome.send(%s, %s);
 								return JSON.stringify(result);
 							})()
-						`, input.CDPMethod, cdpParamsToJSON(input.CDPParams)), &cdpResult).Do(ctx)
+						`, string(methodJSON), paramsJSON), &cdpResult).Do(ctx)
 					}),
 				)
 				if err != nil {
@@ -909,7 +918,11 @@ func newBrowserTool(cfg *BrowserToolConfig) (*agentcore.Tool, *BrowserManager) {
 				session.mu.Unlock()
 
 				var imagesJSON string
-				err := chromedp.Run(ctx,
+				runCtx := session.ctx
+				if runCtx == nil {
+					runCtx = ctx
+				}
+				err := chromedp.Run(runCtx,
 					chromedp.Evaluate(`(() => {
 						const imgs = [];
 						document.querySelectorAll('img').forEach((img, i) => {
@@ -930,6 +943,15 @@ func newBrowserTool(cfg *BrowserToolConfig) (*agentcore.Tool, *BrowserManager) {
 			}
 		},
 	}, defaultBrowserManager
+}
+
+func validCDPMethod(method string) bool {
+	for _, r := range method {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_') {
+			return false
+		}
+	}
+	return method != ""
 }
 
 func cdpParamsToJSON(params map[string]interface{}) string {

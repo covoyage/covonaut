@@ -64,6 +64,7 @@ type ProcessTerminal struct {
 	readFile *os.File
 
 	mu            sync.Mutex
+	writeMu       sync.Mutex
 	started       bool
 	savedState    *term.State
 	savedValid    bool
@@ -71,9 +72,13 @@ type ProcessTerminal struct {
 	onResize      func()
 	stopRead      chan struct{}
 	readDone      chan struct{}
+	probeDone     chan struct{}
 	resizeSig     chan os.Signal
 	resizeDone    chan struct{}
 	stopResize    func()
+	termSig       chan os.Signal
+	stopTerm      chan struct{}
+	stopTermSig   func()
 	signalStopped bool
 	kittyKbdOn    bool
 
@@ -175,7 +180,7 @@ func (t *ProcessTerminal) Start(onInput func(data []byte), onResize func()) erro
 		return nil
 	}
 
-	saved, err := term.MakeRaw(int(t.in.Fd()))
+	saved, err := makeRawMode(t.in.Fd())
 	if err != nil {
 		t.mu.Unlock()
 		return fmt.Errorf("tui: enter raw mode: %w", err)
@@ -204,16 +209,20 @@ func (t *ProcessTerminal) Start(onInput func(data []byte), onResize func()) erro
 	t.onResize = onResize
 	t.stopRead = make(chan struct{})
 	t.readDone = make(chan struct{})
+	t.probeDone = nil
 	t.resizeSig = make(chan os.Signal, 1)
 	t.resizeDone = make(chan struct{})
 	t.stopResize = startResizeNotifications(t.resizeSig)
+	t.termSig = make(chan os.Signal, 1)
+	t.stopTerm = make(chan struct{})
+	t.stopTermSig = startTerminationNotifications(t.termSig)
 	t.signalStopped = false
 	t.started = true
 
-	_, _ = t.out.WriteString("\x1b[?2004h") // enable bracketed paste
+	t.writeStringLocked("\x1b[?2004h") // enable bracketed paste
 
 	if t.shouldEnableKittyKbdLocked() {
-		fmt.Fprintf(t.out, "\x1b[>%du", t.kittyFlags)
+		t.writeStringLocked(fmt.Sprintf("\x1b[>%du", t.kittyFlags))
 		t.kittyKbdOn = true
 		SetKittyProtocolActive(true)
 	}
@@ -221,6 +230,7 @@ func (t *ProcessTerminal) Start(onInput func(data []byte), onResize func()) erro
 	// Capability probe: emit the queries now; replies are parsed in-band by
 	// the read loop (input is never lost — unmatched bytes are forwarded).
 	var probe *probeState
+	var probeDone chan struct{}
 	startProbe := t.probeEnable
 	if startProbe && t.enableKittyKeyboard == kittyKbdAuto && TerminalSupportsKittyKeyboard() {
 		// Env fast path: the terminal already advertises kitty keyboard
@@ -229,18 +239,39 @@ func (t *ProcessTerminal) Start(onInput func(data []byte), onResize func()) erro
 	}
 	if startProbe {
 		probe = newProbeState(time.Now().Add(ProbeTimeout))
+		probeDone = make(chan struct{})
 		t.probe = probe
-		_, _ = t.out.WriteString(terminalCapabilityQueries())
+		t.probeDone = probeDone
+		t.writeStringLocked(terminalCapabilityQueries())
 	}
 
+	termSig := t.termSig
+	stopTerm := t.stopTerm
 	t.mu.Unlock()
 
 	go t.readLoop()
 	if startProbe {
-		go t.finishProbeAfterTimeout(probe)
+		go t.finishProbeAfterTimeout(probe, probeDone)
 	}
 	go t.resizeLoop()
+	go t.termSigLoop(termSig, stopTerm)
 	return nil
+}
+
+func (t *ProcessTerminal) termSigLoop(sigCh <-chan os.Signal, stop <-chan struct{}) {
+	select {
+	case sig := <-sigCh:
+		t.mu.Lock()
+		stopFn := t.stopTermSig
+		t.stopTermSig = nil
+		t.mu.Unlock()
+		if stopFn != nil {
+			stopFn()
+		}
+		_ = t.Stop()
+		reraiseTerminationSignal(sig)
+	case <-stop:
+	}
 }
 
 // Stop restores the tty state. Safe to call multiple times.
@@ -254,6 +285,19 @@ func (t *ProcessTerminal) Stop() error {
 	close(t.stopRead)
 	readFile := t.readFile
 	t.readFile = nil
+	readDone := t.readDone
+	probeDone := t.probeDone
+	t.probeDone = nil
+	t.probe = nil
+	resizeDone := t.resizeDone
+	if t.stopTerm != nil {
+		close(t.stopTerm)
+		t.stopTerm = nil
+	}
+	if t.stopTermSig != nil {
+		t.stopTermSig()
+		t.stopTermSig = nil
+	}
 	if !t.signalStopped {
 		// Stop signal delivery first, then close the channel so the
 		// resizeLoop's `for range` exits. Closing before signal.Stop would
@@ -268,6 +312,8 @@ func (t *ProcessTerminal) Stop() error {
 	}
 	savedValid := t.savedValid
 	saved := t.savedState
+	t.savedValid = false
+	t.savedState = nil
 	// Read kittyKbdOn under the lock: it is written under t.mu in Start,
 	// and reading it unlocked below was a (narrow) data race. Clearing it
 	// here also makes Stop idempotent — a second Stop won't re-emit the
@@ -280,30 +326,52 @@ func (t *ProcessTerminal) Stop() error {
 		_ = readFile.Close()
 	}
 
-	select {
-	case <-t.readDone:
-	case <-time.After(300 * time.Millisecond):
+	if readDone != nil {
+		select {
+		case <-readDone:
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
-	select {
-	case <-t.resizeDone:
-	case <-time.After(300 * time.Millisecond):
+	if probeDone != nil {
+		select {
+		case <-probeDone:
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if resizeDone != nil {
+		select {
+		case <-resizeDone:
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 
+	t.writeMu.Lock()
 	_, _ = t.out.WriteString("\x1b[?2004l") // disable bracketed paste
 	if kittyKbdOn {
 		_, _ = t.out.WriteString("\x1b[<u") // pop kitty keyboard flags
 		SetKittyProtocolActive(false)
 	}
 	_, _ = t.out.WriteString("\x1b[?25h") // ensure cursor is visible
+	t.writeMu.Unlock()
 
 	if savedValid && saved != nil {
-		_ = term.Restore(int(t.in.Fd()), saved)
+		if err := term.Restore(int(t.in.Fd()), saved); err != nil {
+			return fmt.Errorf("tui: restore terminal state: %w", err)
+		}
 	}
 	return nil
 }
 
+func (t *ProcessTerminal) writeStringLocked(s string) {
+	t.writeMu.Lock()
+	_, _ = t.out.WriteString(s)
+	t.writeMu.Unlock()
+}
+
 // Write writes directly to stdout.
 func (t *ProcessTerminal) Write(data []byte) (int, error) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	return t.out.Write(data)
 }
 
@@ -312,20 +380,20 @@ func (t *ProcessTerminal) Size() (int64, int64) {
 	return atomic.LoadInt64(&t.cols), atomic.LoadInt64(&t.rows)
 }
 
-func (t *ProcessTerminal) HideCursor()      { _, _ = t.out.WriteString("\x1b[?25l") }
-func (t *ProcessTerminal) ShowCursor()      { _, _ = t.out.WriteString("\x1b[?25h") }
-func (t *ProcessTerminal) ClearLine()       { _, _ = t.out.WriteString("\x1b[2K") }
-func (t *ProcessTerminal) ClearFromCursor() { _, _ = t.out.WriteString("\x1b[0J") }
-func (t *ProcessTerminal) ClearScreen()     { _, _ = t.out.WriteString("\x1b[2J\x1b[H") }
+func (t *ProcessTerminal) HideCursor()      { t.writeStringLocked("\x1b[?25l") }
+func (t *ProcessTerminal) ShowCursor()      { t.writeStringLocked("\x1b[?25h") }
+func (t *ProcessTerminal) ClearLine()       { t.writeStringLocked("\x1b[2K") }
+func (t *ProcessTerminal) ClearFromCursor() { t.writeStringLocked("\x1b[0J") }
+func (t *ProcessTerminal) ClearScreen()     { t.writeStringLocked("\x1b[2J\x1b[H") }
 func (t *ProcessTerminal) MoveBy(lines int64) {
 	if lines < 0 {
-		fmt.Fprintf(t.out, "\x1b[%dA", -lines)
+		t.writeStringLocked(fmt.Sprintf("\x1b[%dA", -lines))
 	} else if lines > 0 {
-		fmt.Fprintf(t.out, "\x1b[%dB", lines)
+		t.writeStringLocked(fmt.Sprintf("\x1b[%dB", lines))
 	}
 }
 func (t *ProcessTerminal) MoveTo(row, col int64) {
-	fmt.Fprintf(t.out, "\x1b[%d;%dH", row, col)
+	t.writeStringLocked(fmt.Sprintf("\x1b[%d;%dH", row, col))
 }
 
 // PushKittyKeyboard re-emits the Kitty keyboard push sequence (CSI >flags u).
@@ -347,7 +415,7 @@ func (t *ProcessTerminal) PushKittyKeyboard() {
 		t.mu.Unlock()
 		return
 	}
-	fmt.Fprintf(t.out, "\x1b[>%du", t.kittyFlags)
+	t.writeStringLocked(fmt.Sprintf("\x1b[>%du", t.kittyFlags))
 	t.kittyKbdOn = true
 	t.mu.Unlock()
 	SetKittyProtocolActive(true)
@@ -366,13 +434,14 @@ func (t *ProcessTerminal) PopKittyKeyboard() {
 	if !on {
 		return
 	}
-	_, _ = t.out.WriteString("\x1b[<u")
+	t.writeStringLocked("\x1b[<u")
 }
 
 func (t *ProcessTerminal) readLoop() {
 	defer close(t.readDone)
 	t.mu.Lock()
 	readFile := t.readFile
+	stopRead := t.stopRead
 	t.mu.Unlock()
 	if readFile == nil {
 		return
@@ -380,32 +449,35 @@ func (t *ProcessTerminal) readLoop() {
 	buf := make([]byte, 4096)
 	for {
 		select {
-		case <-t.stopRead:
+		case <-stopRead:
 			return
 		default:
 		}
 		n, err := readFile.Read(buf)
-		if n > 0 && t.onInput != nil {
+		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
 			t.mu.Lock()
+			onInput := t.onInput
 			var toInput []byte
-			if p := t.probe; p != nil {
-				// Fast path: no reply frame is mid-assembly and this chunk
-				// cannot start one (reply frames always begin with ESC), so
-				// hand it straight through. The long-lived lax probe must not
-				// add per-keystroke cost on the common hot path.
-				if len(p.buf) == 0 && chunk[0] != 0x1b {
-					toInput = chunk
+			if onInput != nil {
+				if p := t.probe; p != nil {
+					// Fast path: no reply frame is mid-assembly and this chunk
+					// cannot start one (reply frames always begin with ESC), so
+					// hand it straight through. The long-lived lax probe must not
+					// add per-keystroke cost on the common hot path.
+					if len(p.buf) == 0 && chunk[0] != 0x1b {
+						toInput = chunk
+					} else {
+						toInput = t.routeProbeLocked(p, chunk)
+					}
 				} else {
-					toInput = t.routeProbeLocked(p, chunk)
+					toInput = chunk
 				}
-			} else {
-				toInput = chunk
 			}
 			t.mu.Unlock()
-			if len(toInput) > 0 {
-				t.onInput(toInput)
+			if len(toInput) > 0 && onInput != nil {
+				onInput(toInput)
 			}
 		}
 		if err != nil {
@@ -423,14 +495,16 @@ func (t *ProcessTerminal) readLoop() {
 func (t *ProcessTerminal) routeProbeLocked(p *probeState, chunk []byte) []byte {
 	toInput, done := p.feed(chunk)
 	if done || (!p.lax && time.Now().After(p.deadline)) {
-		toInput = append(toInput, p.drain()...)
+		if !done && len(p.buf) > 0 && !p.hasPendingReplyPrefix() {
+			toInput = append(toInput, p.drain()...)
+		}
 		p.lax = true
 		caps := capabilitiesFromProbe(p, capabilitiesFromEnv())
 		t.caps.Store(&caps)
 		// A probe-verified kitty-capable terminal that the env fast path
 		// missed: push the kitty keyboard protocol now that we know.
 		if caps.KittyKeyboard && t.enableKittyKeyboard == kittyKbdAuto && !t.kittyKbdOn {
-			fmt.Fprintf(t.out, "\x1b[>%du", t.kittyFlags)
+			t.writeStringLocked(fmt.Sprintf("\x1b[>%du", t.kittyFlags))
 			t.kittyKbdOn = true
 			SetKittyProtocolActive(true)
 		}
@@ -441,7 +515,11 @@ func (t *ProcessTerminal) routeProbeLocked(p *probeState, chunk []byte) []byte {
 // finishProbeAfterTimeout finalizes the probe even when the terminal never
 // responds (e.g. stdin is a pipe or the reply was lost). Keeps Start
 // non-blocking: this runs up to ProbeTimeout after Start returns.
-func (t *ProcessTerminal) finishProbeAfterTimeout(p *probeState) {
+func (t *ProcessTerminal) finishProbeAfterTimeout(p *probeState, done chan struct{}) {
+	defer close(done)
+	t.mu.Lock()
+	stopRead := t.stopRead
+	t.mu.Unlock()
 	timer := time.NewTimer(ProbeTimeout + 20*time.Millisecond)
 	defer timer.Stop()
 	for {
@@ -449,17 +527,18 @@ func (t *ProcessTerminal) finishProbeAfterTimeout(p *probeState) {
 		case <-timer.C:
 			t.mu.Lock()
 			if t.probe == p {
+				onInput := t.onInput
 				leftover := t.routeProbeLocked(p, nil)
 				t.mu.Unlock()
-				if len(leftover) > 0 && t.onInput != nil {
-					t.onInput(leftover)
+				if len(leftover) > 0 && onInput != nil {
+					onInput(leftover)
 				}
 			} else {
 				// Already finalized by the read loop.
 				t.mu.Unlock()
 			}
 			return
-		case <-t.stopRead:
+		case <-stopRead:
 			return
 		}
 	}
@@ -469,8 +548,11 @@ func (t *ProcessTerminal) resizeLoop() {
 	defer close(t.resizeDone)
 	for range t.resizeSig {
 		cols, rows, err := term.GetSize(int(t.out.Fd()))
-		if err == nil && t.updateSize(int64(cols), int64(rows)) && t.onResize != nil {
-			t.onResize()
+		t.mu.Lock()
+		onResize := t.onResize
+		t.mu.Unlock()
+		if err == nil && t.updateSize(int64(cols), int64(rows)) && onResize != nil {
+			onResize()
 		}
 	}
 }

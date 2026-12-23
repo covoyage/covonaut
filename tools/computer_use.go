@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"image/png"
 	"os"
 	"os/exec"
 	"regexp"
@@ -87,7 +88,10 @@ func getCuaDriverClient(ctx context.Context) (*mcpClient, error) {
 	if cuaDriverClient != nil {
 		return cuaDriverClient, nil
 	}
-	client, err := newMCPClient(ctx, "cua-driver", "mcp")
+	// Use a long-lived context for the cached child process so that cancelling
+	// the first caller's request context does not kill the shared cua-driver
+	// process for all subsequent calls.
+	client, err := newMCPClient(context.Background(), "cua-driver", "mcp")
 	if err != nil {
 		return nil, fmt.Errorf("start cua-driver: %w", err)
 	}
@@ -157,37 +161,52 @@ func checkBlockedTypePattern(text string) error {
 	return nil
 }
 
+func canonicalKeyToken(tok string) string {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	switch t {
+	case "cmd", "command", "meta", "super", "win":
+		return "command"
+	case "ctrl", "control":
+		return "ctrl"
+	case "option", "opt":
+		return "alt"
+	case "esc":
+		return "escape"
+	case "return", "enter":
+		return "return"
+	case "del", "delete":
+		return "delete"
+	case "backspace":
+		return "backspace"
+	case "pgup", "pageup":
+		return "pageup"
+	case "pgdn", "pagedown":
+		return "pagedown"
+	}
+	return t
+}
+
+func canonicalKeyCombo(keys string) string {
+	parts := strings.Split(keys, "+")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		out = append(out, canonicalKeyToken(p))
+	}
+	return strings.Join(out, "+")
+}
+
 func checkBlockedKeyCombo(keys string) error {
-	normalized := strings.ToLower(strings.TrimSpace(keys))
+	combo := canonicalKeyCombo(keys)
 	for _, bk := range blockedKeyCombos {
 		if bk.platform != "" && bk.platform != runtime.GOOS {
 			continue
 		}
-		if strings.ReplaceAll(normalized, " ", "") == strings.ReplaceAll(bk.keys, " ", "") {
+		if combo == canonicalKeyCombo(bk.keys) {
 			return fmt.Errorf("BLOCKED: %s", bk.reason)
-		}
-		parts := strings.Split(bk.keys, "+")
-		userParts := strings.Split(normalized, "+")
-		if len(parts) == len(userParts) {
-			match := true
-			for _, up := range userParts {
-				up = strings.TrimSpace(up)
-				found := false
-				for _, bp := range parts {
-					bp = strings.TrimSpace(bp)
-					if up == bp {
-						found = true
-						break
-					}
-				}
-				if !found {
-					match = false
-					break
-				}
-			}
-			if match {
-				return fmt.Errorf("BLOCKED: %s", bk.reason)
-			}
 		}
 	}
 	return nil
@@ -318,6 +337,49 @@ func wtypeExec(text string) (string, error) {
 		return "", fmt.Errorf("wtype: %w\nstderr: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// psStringExpr encodes an untrusted string as a PowerShell expression that
+// decodes UTF-8 base64 at runtime, eliminating all quoting/subexpression
+// injection regardless of quotes, backticks, `$(...)`, or Unicode delimiters.
+func psStringExpr(s string) string {
+	return "([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString([]byte(s)) + "')))"
+}
+
+// appleScriptString escapes an untrusted value for embedding in an AppleScript
+// double-quoted string literal. Control characters are stripped.
+func appleScriptString(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r >= 0x20 && r != 0x7f {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
+// swayRegexPattern escapes app names before embedding them inside a Sway
+// criteria quoted regular expression.
+func swayRegexPattern(s string) string {
+	esc := regexp.QuoteMeta(s)
+	esc = strings.ReplaceAll(esc, `\`, `\\`)
+	esc = strings.ReplaceAll(esc, `"`, `\"`)
+	esc = strings.ReplaceAll(esc, "\n", "")
+	esc = strings.ReplaceAll(esc, "\r", "")
+	return esc
 }
 
 func scrotExec(path string) error {
@@ -525,8 +587,8 @@ func NewComputerUseTool(cfg *ComputerUseToolConfig) *agentcore.Tool {
 					"type":        "boolean",
 					"description": "Take a screenshot after the action and include it in the result",
 				},
-				"required": []any{"action"},
 			},
+			"required": []any{"action"},
 		},
 		Func: func(ctx context.Context, args json.RawMessage) (any, error) {
 			switch runtime.GOOS {
@@ -712,15 +774,19 @@ func NewComputerUseTool(cfg *ComputerUseToolConfig) *agentcore.Tool {
 				capResult, capErr := cuaCapture(ctx, backend, input.App, "")
 				if capErr == nil {
 					if tr, ok := actionResult.(ToolResult); ok {
-						if trDet, ok := tr.Details.(map[string]any); ok {
-							if capTR, ok := capResult.(ToolResult); ok {
-								if capDet, ok := capTR.Details.(map[string]any); ok {
-									for k, v := range capDet {
-										trDet["capture_after_"+k] = v
-									}
+						trDet, ok := tr.Details.(map[string]any)
+						if !ok || trDet == nil {
+							trDet = map[string]any{}
+							tr.Details = trDet
+						}
+						if capTR, ok := capResult.(ToolResult); ok {
+							if capDet, ok := capTR.Details.(map[string]any); ok {
+								for k, v := range capDet {
+									trDet["capture_after_"+k] = v
 								}
 							}
 						}
+						actionResult = tr
 					}
 				}
 			}
@@ -1221,13 +1287,19 @@ func parseAXElements(axTree string) []somElement {
 }
 
 func parseInt(s string) int {
+	s = strings.TrimSpace(s)
+	sign := 1
+	if strings.HasPrefix(s, "-") {
+		sign = -1
+		s = s[1:]
+	}
 	var n int
 	for _, c := range s {
 		if c >= '0' && c <= '9' {
 			n = n*10 + int(c-'0')
 		}
 	}
-	return n
+	return sign * n
 }
 
 func parseCuaWindows(raw json.RawMessage) []CuaWindow {
@@ -1513,15 +1585,16 @@ func fallbackDrag(backend cuBackend, x1, y1, x2, y2 int) (string, error) {
 		return fmt.Sprintf("Dragged from (%d,%d) to (%d,%d) via cliclick", x1, y1, x2, y2), nil
 	}
 
-	script := fmt.Sprintf(`tell application "System Events"
-		set mouseDown at {%d, %d}
-		delay 0.1
-		set mouseUp at {%d, %d}
-	end tell`, x1, y1, x2, y2)
-	if _, err := osaExec(script); err != nil {
-		return "", fmt.Errorf("drag: %w", err)
+	if _, err := exec.LookPath("cliclick"); err == nil {
+		if _, err := cliclickExec(
+			fmt.Sprintf("dd:%d,%d", x1, y1),
+			fmt.Sprintf("du:%d,%d", x2, y2),
+		); err != nil {
+			return "", fmt.Errorf("drag: %w", err)
+		}
+		return fmt.Sprintf("Dragged from (%d,%d) to (%d,%d) via cliclick", x1, y1, x2, y2), nil
 	}
-	return fmt.Sprintf("Dragged from (%d,%d) to (%d,%d) via osascript", x1, y1, x2, y2), nil
+	return "", fmt.Errorf("drag is not supported by the osascript backend (install cliclick or cua-driver)")
 }
 
 func fallbackType(backend cuBackend, text string) (string, error) {
@@ -1605,12 +1678,13 @@ func osaKeyImpl(keys string) (string, error) {
 		tmpl := `tell app "System Events" to keystroke "%s" using {%s}`
 		if isNamedKey {
 			tmpl = `tell app "System Events" to keystroke %s using {%s}`
+			key = appleScriptString(key)
 		}
-		script = fmt.Sprintf(tmpl, key, modStr)
+		script = fmt.Sprintf(tmpl, appleScriptString(key), modStr)
 	} else if isNamedKey {
 		script = fmt.Sprintf(`tell app "System Events" to keystroke %s`, key)
 	} else {
-		script = fmt.Sprintf(`tell app "System Events" to keystroke "%s"`, key)
+		script = fmt.Sprintf(`tell app "System Events" to keystroke "%s"`, appleScriptString(key))
 	}
 	if _, err := osaExec(script); err != nil {
 		return "", fmt.Errorf("key: %w", err)
@@ -1691,13 +1765,13 @@ func fallbackListApps() (string, error) {
 
 func fallbackFocusApp(app string, raiseWindow bool) (string, error) {
 	if raiseWindow {
-		if _, err := osaExec(fmt.Sprintf(`tell app "%s" to activate`, app)); err != nil {
+		if _, err := osaExec(fmt.Sprintf(`tell app "%s" to activate`, appleScriptString(app))); err != nil {
 			return "", fmt.Errorf("focus: %w", err)
 		}
 		return fmt.Sprintf("Focused via osascript: %s (raised)", app), nil
 	}
 	// Without raise, just verify app is running without bringing it to front
-	if _, err := osaExec(fmt.Sprintf(`tell app "System Events" to exists process "%s"`, app)); err != nil {
+	if _, err := osaExec(fmt.Sprintf(`tell app "System Events" to exists process "%s"`, appleScriptString(app))); err != nil {
 		return "", fmt.Errorf("focus: %w", err)
 	}
 	return fmt.Sprintf("Targeting: %s via osascript (not raised)", app), nil
@@ -1718,11 +1792,12 @@ public class Win32 {
 	[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
-$proc = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Where-Object {$_.ProcessName -like "*%s*"} | Select-Object -First 1
+$appName = %s
+$proc = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Where-Object {$_.ProcessName -like ('*' + $appName + '*')} | Select-Object -First 1
 if (-not $proc) { exit 1 }
 $rect = New-Object Win32+RECT
 [Win32]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)
-"$($rect.Left),$($rect.Top),$($rect.Right - $rect.Left),$($rect.Bottom - $rect.Top)"`, appName)
+"$($rect.Left),$($rect.Top),$($rect.Right - $rect.Left),$($rect.Bottom - $rect.Top)"`, psStringExpr(appName))
 	}
 
 	script := `Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -1840,9 +1915,46 @@ $result | ConvertTo-Json -Compress`
 	}
 	uiaOut = strings.TrimSpace(uiaOut)
 
-	var uiaElements []somElement
-	if err := json.Unmarshal([]byte(uiaOut), &uiaElements); err != nil {
-		return screenshotResult, nil
+	var rawElems []struct {
+		ID    int    `json:"id"`
+		Name  string `json:"name"`
+		Label string `json:"label"`
+		X     int    `json:"x"`
+		Y     int    `json:"y"`
+		W     int    `json:"w"`
+		H     int    `json:"h"`
+	}
+	if err := json.Unmarshal([]byte(uiaOut), &rawElems); err != nil {
+		// ConvertTo-Json emits a single object (not an array) for one match.
+		var single struct {
+			ID    int    `json:"id"`
+			Name  string `json:"name"`
+			Label string `json:"label"`
+			X     int    `json:"x"`
+			Y     int    `json:"y"`
+			W     int    `json:"w"`
+			H     int    `json:"h"`
+		}
+		if err2 := json.Unmarshal([]byte(uiaOut), &single); err2 != nil {
+			return screenshotResult, nil
+		}
+		rawElems = append(rawElems, struct {
+			ID    int    `json:"id"`
+			Name  string `json:"name"`
+			Label string `json:"label"`
+			X     int    `json:"x"`
+			Y     int    `json:"y"`
+			W     int    `json:"w"`
+			H     int    `json:"h"`
+		}{single.ID, single.Name, single.Label, single.X, single.Y, single.W, single.H})
+	}
+	uiaElements := make([]somElement, 0, len(rawElems))
+	for _, re := range rawElems {
+		label := re.Label
+		if label == "" {
+			label = re.Name
+		}
+		uiaElements = append(uiaElements, somElement{ID: re.ID, Label: label, X: re.X, Y: re.Y, W: re.W, H: re.H})
 	}
 	if len(uiaElements) == 0 {
 		return screenshotResult, nil
@@ -1952,13 +2064,25 @@ public class Win32 {
 }
 
 func winType(text string) (string, error) {
-	escaped := strings.ReplaceAll(text, `"`, `""`)
 	script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.SendKeys]::SendWait("%s")`, escaped)
+$text = %s
+[System.Windows.Forms.SendKeys]::SendWait($text)`, psStringExpr(text))
 	if _, err := pwshExec(script); err != nil {
 		return "", fmt.Errorf("type: %w", err)
 	}
 	return fmt.Sprintf("Typed via powershell: %s", text), nil
+}
+
+var winSendKeysTokens = map[string]string{
+	"return": "{ENTER}", "enter": "{ENTER}",
+	"escape": "{ESC}", "esc": "{ESC}",
+	"tab": "{TAB}", "space": " ",
+	"backspace": "{BACKSPACE}", "delete": "{DEL}",
+	"up": "{UP}", "down": "{DOWN}",
+	"left": "{LEFT}", "right": "{RIGHT}",
+	"home": "{HOME}", "end": "{END}",
+	"pageup": "{PGUP}", "pagedown": "{PGDN}",
+	"pgup": "{PGUP}", "pgdn": "{PGDN}",
 }
 
 func winKey(keys string) (string, error) {
@@ -1967,6 +2091,9 @@ func winKey(keys string) (string, error) {
 	var key string
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
 		lower := strings.ToLower(p)
 		switch lower {
 		case "cmd", "command", "ctrl", "control":
@@ -1976,21 +2103,30 @@ func winKey(keys string) (string, error) {
 		case "shift":
 			mods = append(mods, "+")
 		default:
-			if vk, ok := winVK[lower]; ok {
-				key = string(rune(vk))
+			if tok, ok := winSendKeysTokens[lower]; ok {
+				key = tok
 			} else if len(p) == 1 {
-				key = p
+				switch p {
+				case "+", "^", "%", "~", "(", ")", "{", "}", "[", "]":
+					key = "{" + p + "}"
+				default:
+					key = p
+				}
 			} else {
-				key = p
+				return "", fmt.Errorf("unsupported key %q", p)
 			}
 		}
+	}
+	if key == "" {
+		return "", fmt.Errorf("key required")
 	}
 	sendKey := key
 	if len(mods) > 0 {
 		sendKey = strings.Join(mods, "") + "(" + key + ")"
 	}
 	script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.SendKeys]::SendWait("%s")`, sendKey)
+$key = %s
+[System.Windows.Forms.SendKeys]::SendWait($key)`, psStringExpr(sendKey))
 	if _, err := pwshExec(script); err != nil {
 		return "", fmt.Errorf("key: %w", err)
 	}
@@ -2002,18 +2138,18 @@ func winScroll(direction string, amount int) (string, error) {
 	if direction == "down" || direction == "right" {
 		delta = -delta
 	}
-	var hScrollFlag string
+	flag := "0x0800" // MOUSEEVENTF_WHEEL
 	if direction == "left" || direction == "right" {
-		hScrollFlag = ", 0x0001"
+		flag = "0x01000" // MOUSEEVENTF_HWHEEL
 	}
 	script := fmt.Sprintf(`Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class Win32 {
-	[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+	[DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
 }
 "@
-[Win32]::mouse_event(0x0800, 0, 0, %d%s, [UIntPtr]::Zero)`, delta, hScrollFlag)
+[Win32]::mouse_event(%s, 0, 0, %d, [UIntPtr]::Zero)`, flag, delta)
 	if _, err := pwshExec(script); err != nil {
 		return "", fmt.Errorf("scroll: %w", err)
 	}
@@ -2056,12 +2192,14 @@ public class Win32 {
 	[DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);
 }
 "@
-$proc = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Where-Object {$_.ProcessName -like "*%s*"}
+$appName = %s
+$raise = %s
+$proc = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Where-Object {$_.ProcessName -like ('*' + $appName + '*')}
 if (-not $proc) { exit 1 }
-if (%t) {
+if ($raise) {
 	[Win32]::ShowWindow($proc.MainWindowHandle, 9)
 	[Win32]::SetForegroundWindow($proc.MainWindowHandle)
-}`, app, raiseWindow)
+}`, psStringExpr(app), map[bool]string{true: "$true", false: "$false"}[raiseWindow])
 	if _, err := pwshExec(script); err != nil {
 		return "", fmt.Errorf("focus: %w", err)
 	}
@@ -2441,10 +2579,11 @@ func waylandFocusApp(app string, raiseWindow bool) (string, error) {
 	// Try Sway
 	if _, err := exec.LookPath("swaymsg"); err == nil {
 		if raiseWindow {
-			if err := exec.Command("swaymsg", fmt.Sprintf(`[title="(?i)%s"]`, app), "focus").Run(); err == nil {
+			pattern := swayRegexPattern(app)
+			if err := exec.Command("swaymsg", fmt.Sprintf(`[title="(?i)%s"]`, pattern), "focus").Run(); err == nil {
 				return fmt.Sprintf("Focused via Sway: %s (raised)", app), nil
 			}
-			if err := exec.Command("swaymsg", fmt.Sprintf(`[app_id="(?i)%s"]`, app), "focus").Run(); err == nil {
+			if err := exec.Command("swaymsg", fmt.Sprintf(`[app_id="(?i)%s"]`, pattern), "focus").Run(); err == nil {
 				return fmt.Sprintf("Focused via Sway: %s (raised)", app), nil
 			}
 		} else {
@@ -2528,16 +2667,17 @@ func ydoKey(keys string) (string, error) {
 			}
 		}
 	}
-	allKeys := append(mods, key)
-	for _, k := range allKeys {
-		if _, err := ydoExec("key", k); err != nil {
-			return "", fmt.Errorf("key: %w", err)
-		}
+	// Press modifiers down (1:0), press and release main key, release modifiers (0:0).
+	var tokens []string
+	for _, m := range mods {
+		tokens = append(tokens, m+":1")
 	}
+	tokens = append(tokens, key+":1", key+":0")
 	for i := len(mods) - 1; i >= 0; i-- {
-		if _, err := ydoExec("key", mods[i]); err != nil {
-			return "", fmt.Errorf("key release: %w", err)
-		}
+		tokens = append(tokens, mods[i]+":0")
+	}
+	if _, err := ydoExec(append([]string{"key"}, tokens...)...); err != nil {
+		return "", fmt.Errorf("key: %w", err)
 	}
 	return fmt.Sprintf("Pressed via ydotool: %s", keys), nil
 }
@@ -2562,7 +2702,7 @@ func cropImageToBounds(data []byte, x, y, w, h int) ([]byte, error) {
 			return data, nil
 		}
 	} else {
-		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 85}); err != nil {
+		if err := png.Encode(&buf, dst); err != nil {
 			return data, nil
 		}
 	}
@@ -2575,5 +2715,5 @@ func getWindowBounds(app string) (string, error) {
 		set appWin to window 1 of appProc
 		set {x, y, w, h} to position and size of appWin
 		return (x as text) & "," & (y as text) & "," & (w as text) & "," & (h as text)
-	end tell`, app))
+	end tell`, appleScriptString(app)))
 }

@@ -5,9 +5,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/covoyage/covonaut/tui/core"
 )
+
+const maxIncompleteEscapeBytes = 16 * 1024
 
 // ---------------------------------------------------------------------------
 // StdinBuffer
@@ -43,6 +46,7 @@ type StdinBufferOptions struct {
 type StdinBuffer struct {
 	opts StdinBufferOptions
 
+	deliverMu  sync.Mutex
 	mu         sync.Mutex
 	buf        []byte
 	inPaste    bool
@@ -138,6 +142,9 @@ type stdinEvent struct {
 
 // Feed appends raw bytes and drains any complete events in exact arrival order.
 func (b *StdinBuffer) Feed(data []byte) {
+	b.deliverMu.Lock()
+	defer b.deliverMu.Unlock()
+
 	b.mu.Lock()
 	b.buf = append(b.buf, data...)
 	events := b.drainLocked()
@@ -183,6 +190,9 @@ const EscFlushDelay = 50 * time.Millisecond
 // NewStdinBuffer calls it independently of the render loop, so a lone ESC
 // still fires even when the render loop is blocked in a long Update.
 func (b *StdinBuffer) FlushEsc() {
+	b.deliverMu.Lock()
+	defer b.deliverMu.Unlock()
+
 	b.mu.Lock()
 	pending := len(b.buf) == 1 && b.buf[0] == 0x1B
 	if !pending || b.escPendingAt.IsZero() || time.Since(b.escPendingAt) < EscFlushDelay {
@@ -325,6 +335,12 @@ func (b *StdinBuffer) drainLocked() (events []stdinEvent) {
 			events = append(events, stdinEvent{kind: stdinEventKey, text: k})
 		}
 		if consumed == 0 {
+			if len(b.buf) > maxIncompleteEscapeBytes {
+				// Bound runaway unterminated CSI/OSC/APC/DCS/PM/SOS sequences
+				// so memory stays bounded and later keystrokes are not blocked.
+				b.buf = nil
+				b.escPendingAt = time.Time{}
+			}
 			return
 		}
 		b.buf = append(b.buf[:0], b.buf[consumed:]...)
@@ -353,10 +369,23 @@ func (b *StdinBuffer) appendPaste(p []byte) {
 		return
 	}
 	if int64(len(p)) > remaining {
-		p = p[:remaining]
+		p = truncateUTF8Boundary(p, int(remaining))
 	}
 	b.pasteBuf.Write(p)
 	b.pasteBytes += int64(len(p))
+}
+
+func truncateUTF8Boundary(p []byte, limit int) []byte {
+	if limit >= len(p) {
+		return p
+	}
+	if limit <= 0 {
+		return nil
+	}
+	for limit > 0 && !utf8.RuneStart(p[limit]) {
+		limit--
+	}
+	return p[:limit]
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +446,7 @@ func ansiSeqComplete(buf []byte, i int, adv int) bool {
 	case '[':
 		last := buf[i+adv-1]
 		return last >= 0x40 && last <= 0x7E
-	case ']', '_', 'P', '^':
+	case ']', '_', 'P', '^', 'X':
 		// Terminated by BEL or ESC '\\'
 		tail := buf[i+adv-1]
 		if tail == 0x07 {

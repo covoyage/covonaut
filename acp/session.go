@@ -2,6 +2,8 @@ package acp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,14 @@ import (
 
 	"github.com/covoyage/covonaut/agentcore"
 )
+
+func randomSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
 
 type sessionState struct {
 	SessionID             string
@@ -103,7 +113,7 @@ func (sm *SessionManager) CreateSessionWithOptions(ctx context.Context, cwd, ses
 	}
 
 	if sessionID == "" {
-		sessionID = fmt.Sprintf("%d", time.Now().UnixNano())
+		sessionID = randomSessionID()
 	}
 	if sm.GetSession(sessionID) != nil {
 		return nil, fmt.Errorf("session %s already exists", sessionID)
@@ -163,7 +173,9 @@ func (sm *SessionManager) UpdateCWD(sessionID, cwd string) *sessionState {
 	if err != nil {
 		absCWD = cwd
 	}
+	state.mu.Lock()
 	state.CWD = absCWD
+	state.mu.Unlock()
 	if err := sm.saveSessionMeta(state); err != nil {
 		sm.logger.Error("persist session cwd", "error", err)
 	}
@@ -175,7 +187,9 @@ func (sm *SessionManager) UpdateModel(sessionID, model string) error {
 	if state == nil {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
+	state.mu.Lock()
 	state.Model = model
+	state.mu.Unlock()
 	return sm.saveSessionMeta(state)
 }
 
@@ -184,7 +198,9 @@ func (sm *SessionManager) UpdateMode(sessionID, mode string) error {
 	if state == nil {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
+	state.mu.Lock()
 	state.Mode = mode
+	state.mu.Unlock()
 	return sm.saveSessionMeta(state)
 }
 
@@ -271,16 +287,20 @@ func (sm *SessionManager) ListSessionsContext(ctx context.Context, cwd string) (
 	sm.mu.RLock()
 	active := make(map[string]SessionInfo, len(sm.sessions))
 	for id, state := range sm.sessions {
-		if cwd != "" && state.CWD != cwd {
-			continue
-		}
-		active[id] = SessionInfo{
+		state.mu.Lock()
+		cwdMatch := cwd == "" || state.CWD == cwd
+		info := SessionInfo{
 			SessionID:             id,
 			CWD:                   state.CWD,
 			Title:                 state.Title,
 			UpdatedAt:             state.UpdatedAt,
 			AdditionalDirectories: append([]string(nil), state.AdditionalDirectories...),
 		}
+		state.mu.Unlock()
+		if !cwdMatch {
+			continue
+		}
+		active[id] = info
 	}
 	sm.mu.RUnlock()
 
@@ -446,6 +466,7 @@ func (sm *SessionManager) Cleanup() {
 }
 
 func (sm *SessionManager) saveSessionMeta(state *sessionState) error {
+	state.mu.Lock()
 	meta := SessionMeta{
 		SessionID:             state.SessionID,
 		CWD:                   state.CWD,
@@ -456,11 +477,14 @@ func (sm *SessionManager) saveSessionMeta(state *sessionState) error {
 		AdditionalDirectories: append([]string(nil), state.AdditionalDirectories...),
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
+	state.mu.Unlock()
 	if err := sm.sessionStore.SaveSessionMeta(meta); err != nil {
 		sm.logger.Error("failed to save session meta", "err", err)
 		return fmt.Errorf("persist ACP session metadata: %w", err)
 	}
+	state.mu.Lock()
 	state.UpdatedAt = meta.UpdatedAt
+	state.mu.Unlock()
 	return nil
 }
 
@@ -655,14 +679,15 @@ func registerEventListeners(sessionID string, core *agentcore.Agent, cwd string,
 			return
 		}
 		streamMu.Lock()
-		key := ev.MessageID
-		if key == "" {
-			key = ev.AttemptID
+		for _, key := range []string{ev.MessageID, ev.AttemptID} {
+			if key == "" {
+				continue
+			}
+			if streamed[key] == nil {
+				streamed[key] = make(map[agentcore.BlockKind]bool)
+			}
+			streamed[key][kind] = true
 		}
-		if streamed[key] == nil {
-			streamed[key] = make(map[agentcore.BlockKind]bool)
-		}
-		streamed[key][kind] = true
 		streamMu.Unlock()
 		messageID := ev.MessageID
 		if kind == agentcore.BlockKindThinking {
@@ -683,12 +708,16 @@ func registerEventListeners(sessionID string, core *agentcore.Agent, cwd string,
 		}
 		toolMu.Unlock()
 		streamMu.Lock()
-		key := ev.Message.ID
-		if key == "" {
-			key = ev.Message.InvocationID
+		kinds := make(map[agentcore.BlockKind]bool)
+		for _, key := range []string{ev.Message.ID, ev.Message.InvocationID} {
+			if key == "" {
+				continue
+			}
+			for k, v := range streamed[key] {
+				kinds[k] = kinds[k] || v
+			}
+			delete(streamed, key)
 		}
-		kinds := streamed[key]
-		delete(streamed, key)
 		streamMu.Unlock()
 		message := ev.Message.Clone()
 		if kinds[agentcore.BlockKindText] {

@@ -156,12 +156,15 @@ func (s *SkillCenter) moveSelected(delta int) {
 
 func (s *SkillCenter) confirm() {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	var item SkillItem
+	var fn func(SkillItem)
 	if len(s.filtered) > 0 && s.selected >= 0 && s.selected < len(s.filtered) {
-		item := s.filtered[s.selected]
-		if s.onSelect != nil {
-			s.onSelect(item)
-		}
+		item = s.filtered[s.selected]
+		fn = s.onSelect
+	}
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(item)
 	}
 }
 

@@ -492,4 +492,3 @@ func TestHeadersByOriginNormalization(t *testing.T) {
 		t.Fatalf("different port leaked credentials: %q", got)
 	}
 }
-

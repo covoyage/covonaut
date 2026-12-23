@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const maxCapabilitiesResponseBytes = 4 << 20 // 4 MiB
 
 // StreamEvent represents one parsed SSE frame received from an AG-UI server.
 type StreamEvent struct {
@@ -49,7 +52,7 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	c := &Client{
 		endpoint:   strings.TrimRight(endpoint, "/"),
-		httpClient: &http.Client{Transport: transport},
+		httpClient: &http.Client{Transport: transport, CheckRedirect: util.StripAuthOnCrossHostRedirect},
 		headers:    make(http.Header),
 	}
 	for _, opt := range opts {
@@ -78,7 +81,7 @@ func (c *Client) Capabilities(ctx context.Context) (*AgentCapabilities, error) {
 		return nil, fmt.Errorf("agui capabilities HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var caps AgentCapabilities
-	if err := json.NewDecoder(resp.Body).Decode(&caps); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCapabilitiesResponseBytes)).Decode(&caps); err != nil {
 		return nil, fmt.Errorf("decode agui capabilities: %w", err)
 	}
 	return &caps, nil

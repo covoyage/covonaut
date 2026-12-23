@@ -204,4 +204,3 @@ func TestCallTargetWithRetryHonorsErrorRetryCap(t *testing.T) {
 		t.Fatalf("expected 2 total provider calls (1 initial + 1 retry), got %d", calls)
 	}
 }
-

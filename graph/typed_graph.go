@@ -99,9 +99,17 @@ func (graph *TypedGraph[T]) Compile(options TypedCompileOptions[T]) (*CompiledTy
 	if maxSteps <= 0 {
 		maxSteps = 100
 	}
+	nodesSnapshot := make(map[string]agentcore.Runnable[T, T], len(graph.nodes))
+	for k, v := range graph.nodes {
+		nodesSnapshot[k] = v
+	}
+	edgesSnapshot := make(map[string][]string, len(graph.edges))
+	for k, v := range graph.edges {
+		edgesSnapshot[k] = append([]string(nil), v...)
+	}
 	return &CompiledTypedGraph[T]{
-		nodes:    graph.nodes,
-		edges:    graph.edges,
+		nodes:    nodesSnapshot,
+		edges:    edgesSnapshot,
 		revEdges: revEdges,
 		sorted:   sorted,
 		entry:    options.EntryNode,
@@ -119,6 +127,10 @@ func (graph *CompiledTypedGraph[T]) Run(ctx context.Context, input T) (T, error)
 	var steps int64
 
 	for _, layer := range graph.sorted {
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
 		names := make([]string, 0, len(layer))
 		for _, name := range layer {
 			if reachable[name] {
@@ -128,37 +140,46 @@ func (graph *CompiledTypedGraph[T]) Run(ctx context.Context, input T) (T, error)
 		if len(names) == 0 {
 			continue
 		}
+		sort.Strings(names)
+		if steps+int64(len(names)) > graph.maxSteps {
+			var zero T
+			return zero, agentcore.WrapNodeError(agentcore.ErrExceedMaxSteps, "typed_graph")
+		}
+		nodeInputs := make(map[string]T, len(names))
+		for _, name := range names {
+			nodeInput, err := graph.nodeInput(ctx, name, input, outputs)
+			if err != nil {
+				var zero T
+				return zero, err
+			}
+			nodeInputs[name] = nodeInput
+		}
+
+		layerCtx, cancel := context.WithCancel(ctx)
 		results := make(map[string]T, len(names))
 		errorsByNode := make(map[string]error, len(names))
 		var mutex sync.Mutex
 		var wait sync.WaitGroup
 		for _, name := range names {
 			steps++
-			if steps > graph.maxSteps {
-				var zero T
-				return zero, agentcore.WrapNodeError(agentcore.ErrExceedMaxSteps, "typed_graph")
-			}
-			nodeInput, err := graph.nodeInput(ctx, name, input, outputs)
-			if err != nil {
-				var zero T
-				return zero, err
-			}
 			wait.Add(1)
 			go func(nodeName string, value T) {
 				defer wait.Done()
-				nodeCtx, nodeSpan, _ := agentcore.StartComponentRun(ctx, graph.tracer, "typed_graph_node", nodeName)
+				nodeCtx, nodeSpan, _ := agentcore.StartComponentRun(layerCtx, graph.tracer, "typed_graph_node", nodeName)
 				defer nodeSpan.End()
 				output, runErr := graph.nodes[nodeName].Invoke(nodeCtx, value)
 				if runErr != nil {
 					nodeSpan.RecordError(runErr)
+					cancel()
 				}
 				mutex.Lock()
 				results[nodeName] = output
 				errorsByNode[nodeName] = runErr
 				mutex.Unlock()
-			}(name, nodeInput)
+			}(name, nodeInputs[name])
 		}
 		wait.Wait()
+		cancel()
 		for _, name := range names {
 			if err := errorsByNode[name]; err != nil {
 				var zero T

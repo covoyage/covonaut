@@ -39,8 +39,8 @@ type Loader struct {
 	// ticker 状态独立加锁：Render 期需要按时间节流地推进展示窗口，
 	// 避免与主状态共用一把锁产生写锁竞争。
 	tickerMu   sync.Mutex
-	tickerIn   string   // 上游最新写入的副文案
-	tickerShow string   // 当前展示的窗口（节流同步自 tickerIn）
+	tickerIn   string    // 上游最新写入的副文案
+	tickerShow string    // 当前展示的窗口（节流同步自 tickerIn）
 	tickerAt   time.Time // 上次同步时刻
 }
 

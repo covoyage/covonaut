@@ -1,10 +1,11 @@
 package chatcompat
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"strings"
@@ -61,15 +62,10 @@ func reasoningEffort(config *agentcore.ThinkingConfig) string {
 }
 
 type responsesTool struct {
-	Type     string             `json:"type"`
-	Name     string             `json:"name,omitempty"`
-	Function *responsesToolFunc `json:"function,omitempty"`
-}
-
-type responsesToolFunc struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Parameters  map[string]any `json:"parameters"`
+	Type        string         `json:"type"`
+	Name        string         `json:"name,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
 type responsesInputMessage struct {
@@ -87,16 +83,21 @@ type responsesInputContent struct {
 type responsesFunctionCallOutput struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
-	Output string `json:"output"`
+	Output any    `json:"output"`
+}
+
+type responsesIncompleteDetails struct {
+	Reason string `json:"reason"`
 }
 
 type responsesResponse struct {
-	ID     string                `json:"id"`
-	Object string                `json:"object"`
-	Status string                `json:"status"`
-	Output []responsesOutputItem `json:"output"`
-	Usage  *responsesUsage       `json:"usage,omitempty"`
-	Error  *responsesError       `json:"error,omitempty"`
+	ID                string                      `json:"id"`
+	Object            string                      `json:"object"`
+	Status            string                      `json:"status"`
+	Output            []responsesOutputItem       `json:"output"`
+	Usage             *responsesUsage             `json:"usage,omitempty"`
+	Error             *responsesError             `json:"error,omitempty"`
+	IncompleteDetails *responsesIncompleteDetails `json:"incomplete_details,omitempty"`
 }
 
 type responsesError struct {
@@ -162,12 +163,17 @@ type responsesUsage struct {
 }
 
 type responsesStreamEvent struct {
-	Type     string             `json:"type"`
-	Response *responsesResponse `json:"response,omitempty"`
-	Delta    string             `json:"delta,omitempty"`
-	Item     json.RawMessage    `json:"item,omitempty"`
-	Output   json.RawMessage    `json:"output,omitempty"`
-	Usage    *responsesUsage    `json:"usage,omitempty"`
+	Type        string             `json:"type"`
+	Response    *responsesResponse `json:"response,omitempty"`
+	Delta       string             `json:"delta,omitempty"`
+	Item        json.RawMessage    `json:"item,omitempty"`
+	ItemID      string             `json:"item_id,omitempty"`
+	OutputIndex *int64             `json:"output_index,omitempty"`
+	Output      json.RawMessage    `json:"output,omitempty"`
+	Usage       *responsesUsage    `json:"usage,omitempty"`
+	Error       *responsesError    `json:"error,omitempty"`
+	Code        string             `json:"code,omitempty"`
+	Message     string             `json:"message,omitempty"`
 }
 
 func ToResponsesInput(msgs []agentcore.Message) any {
@@ -233,27 +239,59 @@ func ToResponsesInput(msgs []agentcore.Message) any {
 					items = append(items, responsesReasoningInputItem(bl))
 				}
 			}
-			if len(m.ToolCalls) > 0 {
-				for _, tc := range m.ToolCalls {
-					items = append(items, map[string]any{
-						"type":      "function_call",
-						"call_id":   tc.ID,
-						"name":      tc.Name,
-						"arguments": tc.Arguments,
-					})
-				}
-			} else {
+			if m.Content != "" || len(m.ToolCalls) == 0 {
 				items = append(items, responsesInputMessage{
 					Role:    "assistant",
 					Content: m.Content,
 				})
 			}
+			for _, tc := range m.ToolCalls {
+				items = append(items, map[string]any{
+					"type":      "function_call",
+					"call_id":   tc.ID,
+					"name":      tc.Name,
+					"arguments": tc.Arguments,
+				})
+			}
 
 		case agentcore.RoleTool:
+			var output any = m.Content
+			if len(m.Blocks) > 0 {
+				var parts []responsesInputContent
+				hasImage := false
+				for _, bl := range m.Blocks {
+					if bl.Kind == agentcore.BlockKindImage && bl.URL != "" {
+						hasImage = true
+						break
+					}
+				}
+				if hasImage {
+					if m.Content != "" {
+						parts = append(parts, responsesInputContent{Type: "input_text", Text: m.Content})
+					}
+					for _, bl := range m.Blocks {
+						switch bl.Kind {
+						case agentcore.BlockKindText:
+							if bl.Text != "" {
+								parts = append(parts, responsesInputContent{Type: "input_text", Text: bl.Text})
+							}
+						case agentcore.BlockKindImage:
+							if bl.URL != "" {
+								parts = append(parts, responsesInputContent{
+									Type:     "input_image",
+									ImageURL: bl.URL,
+									Detail:   bl.Detail,
+								})
+							}
+						}
+					}
+					output = parts
+				}
+			}
 			items = append(items, responsesFunctionCallOutput{
 				Type:   "function_call_output",
 				CallID: m.ToolCallID,
-				Output: m.Content,
+				Output: output,
 			})
 		}
 	}
@@ -267,12 +305,10 @@ func ToResponsesTools(defs []agentcore.ToolDefinition) []responsesTool {
 	out := make([]responsesTool, len(defs))
 	for i, d := range defs {
 		out[i] = responsesTool{
-			Type: "function",
-			Function: &responsesToolFunc{
-				Name:        d.Name,
-				Description: d.Description,
-				Parameters:  d.Parameters,
-			},
+			Type:        "function",
+			Name:        d.Name,
+			Description: d.Description,
+			Parameters:  d.Parameters,
 		}
 	}
 	return out
@@ -282,15 +318,64 @@ func ToResponsesTextFormat(format *agentcore.ResponseFormat) *responsesTextConfi
 	if format == nil {
 		return nil
 	}
-	if format.Type == agentcore.ResponseFormatJSONSchema && format.JSONSchema != nil {
+	switch format.Type {
+	case agentcore.ResponseFormatJSONObject:
 		return &responsesTextConfig{
 			Format: &responsesTextFormat{
-				Type:   "json_schema",
-				Name:   format.JSONSchema.Name,
-				Strict: format.JSONSchema.Strict,
-				Schema: format.JSONSchema.Schema,
+				Type: "json_object",
 			},
 		}
+	case agentcore.ResponseFormatJSONSchema:
+		if format.JSONSchema != nil {
+			return &responsesTextConfig{
+				Format: &responsesTextFormat{
+					Type:   "json_schema",
+					Name:   format.JSONSchema.Name,
+					Strict: format.JSONSchema.Strict,
+					Schema: format.JSONSchema.Schema,
+				},
+			}
+		}
+	}
+	return nil
+}
+
+func responsesFinishReason(resp *responsesResponse, hasToolCalls bool) string {
+	if resp == nil {
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return ""
+	}
+	switch resp.Status {
+	case "incomplete":
+		if resp.IncompleteDetails != nil {
+			switch resp.IncompleteDetails.Reason {
+			case "max_output_tokens":
+				return "length"
+			case "content_filter":
+				return "content_filter"
+			default:
+				return resp.IncompleteDetails.Reason
+			}
+		}
+		return "incomplete"
+	case "completed":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
+	default:
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return ""
+	}
+}
+
+func (p *Provider) responsesExtraBody(req *agentcore.ProviderRequest) map[string]any {
+	if p.config.BuildExtraBody != nil {
+		return p.config.BuildExtraBody(req)
 	}
 	return nil
 }
@@ -303,7 +388,7 @@ func (p *Provider) completeResponses(ctx context.Context, req *agentcore.Provide
 
 	rr := p.buildResponsesRequest(req, msgs, false)
 
-	httpResp, err := p.doHTTP(ctx, rr, nil)
+	httpResp, err := p.doHTTP(ctx, rr, p.responsesExtraBody(req))
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +409,7 @@ func (p *Provider) completeResponses(ctx context.Context, req *agentcore.Provide
 		if err != nil {
 			return nil, fmt.Errorf("encode responses api error: %w", err)
 		}
-		return nil, agentcore.NewHTTPProviderFailure("responses", httpResp.StatusCode, body, httpResp.Header)
+		return nil, agentcore.NewHTTPProviderFailure("responses", 0, body, httpResp.Header)
 	}
 
 	return p.convertResponsesOutput(&resp, req)
@@ -338,7 +423,7 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 
 	rr := p.buildResponsesRequest(req, msgs, true)
 
-	httpResp, err := p.doHTTP(ctx, rr, nil)
+	httpResp, err := p.doHTTP(ctx, rr, p.responsesExtraBody(req))
 	if err != nil {
 		return nil, err
 	}
@@ -355,80 +440,177 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 		defer httpResp.Body.Close()
 		defer close(ch)
 
-		var currentFunctionCall struct {
-			ID      string
-			CallID  string
-			Name    string
-			ArgsBuf strings.Builder
-		}
-		streamedReasoningSummary := false
-
-		scanner := bufio.NewScanner(httpResp.Body)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "event: ") {
-				if strings.HasPrefix(line, "data: ") {
-				}
-				continue
+		send := func(sd agentcore.StreamDelta) bool {
+			select {
+			case ch <- sd:
+				return true
+			case <-ctx.Done():
+				return false
 			}
-			eventType := strings.TrimPrefix(line, "event: ")
+		}
 
-			if !scanner.Scan() {
+		type activeFunctionCall struct {
+			index     int64
+			itemID    string
+			outputIdx *int64
+			callID    string
+			name      string
+			argsBuf   strings.Builder
+		}
+
+		callsByItemID := map[string]*activeFunctionCall{}
+		callsByOutputIdx := map[int64]*activeFunctionCall{}
+		var lastCall *activeFunctionCall
+		var nextCallIndex int64
+		hasToolCalls := false
+
+		streamedReasoningByItem := map[string]bool{}
+		streamedReasoningFallback := false
+		var lastReasoningItemID string
+
+		lookupCall := func(itemID string, outputIdx *int64) *activeFunctionCall {
+			if itemID != "" {
+				if fc, ok := callsByItemID[itemID]; ok {
+					return fc
+				}
+			}
+			if outputIdx != nil {
+				if fc, ok := callsByOutputIdx[*outputIdx]; ok {
+					return fc
+				}
+			}
+			if itemID == "" && outputIdx == nil {
+				return lastCall
+			}
+			return nil
+		}
+
+		registerCall := func(itemID string, outputIdx *int64, callID, name string) *activeFunctionCall {
+			fc := &activeFunctionCall{
+				index:     nextCallIndex,
+				itemID:    itemID,
+				outputIdx: outputIdx,
+				callID:    callID,
+				name:      name,
+			}
+			nextCallIndex++
+			if itemID != "" {
+				callsByItemID[itemID] = fc
+			}
+			if outputIdx != nil {
+				callsByOutputIdx[*outputIdx] = fc
+			}
+			lastCall = fc
+			return fc
+		}
+
+		reader := util.NewReader(httpResp.Body, 0, 0)
+		for {
+			ev, err := reader.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				send(agentcore.StreamDelta{Err: fmt.Errorf("responses stream: %w", err)})
 				return
 			}
-			dataLine := scanner.Text()
-			if !strings.HasPrefix(dataLine, "data: ") {
-				continue
+			if ev.Data == "[DONE]" {
+				return
 			}
-			data := strings.TrimPrefix(dataLine, "data: ")
 
 			var evt responsesStreamEvent
-			if err := json.Unmarshal([]byte(data), &evt); err != nil {
+			if err := json.Unmarshal([]byte(ev.Data), &evt); err != nil {
 				continue
 			}
-			evt.Type = eventType
+			eventType := ev.Event
+			if eventType == "" {
+				eventType = evt.Type
+			}
 
-			switch evt.Type {
+			switch eventType {
+			case "error":
+				errPayload := []byte(ev.Data)
+				if evt.Error != nil {
+					if b, merr := json.Marshal(map[string]any{"error": evt.Error}); merr == nil {
+						errPayload = b
+					}
+				} else if evt.Message != "" || evt.Code != "" {
+					if b, merr := json.Marshal(map[string]any{"error": map[string]string{"code": evt.Code, "message": evt.Message}}); merr == nil {
+						errPayload = b
+					}
+				}
+				send(agentcore.StreamDelta{Err: agentcore.NewHTTPProviderFailure("responses", 0, errPayload, httpResp.Header)})
+				return
+
+			case "response.failed":
+				errPayload := []byte(ev.Data)
+				if evt.Response != nil && evt.Response.Error != nil {
+					if b, merr := json.Marshal(map[string]any{"error": evt.Response.Error}); merr == nil {
+						errPayload = b
+					}
+				} else if evt.Error != nil {
+					if b, merr := json.Marshal(map[string]any{"error": evt.Error}); merr == nil {
+						errPayload = b
+					}
+				}
+				send(agentcore.StreamDelta{Err: agentcore.NewHTTPProviderFailure("responses", 0, errPayload, httpResp.Header)})
+				return
+
 			case "response.output_text.delta":
 				sd := agentcore.StreamDelta{Content: evt.Delta}
 				if evt.Delta != "" {
 					sd.Blocks = TextBlocks(evt.Delta)
 				}
-				select {
-				case ch <- sd:
-				case <-ctx.Done():
+				if !send(sd) {
 					return
 				}
 
 			case "response.reasoning_summary_text.delta":
 				if evt.Delta != "" {
-					streamedReasoningSummary = true
+					rID := evt.ItemID
+					if rID == "" {
+						rID = lastReasoningItemID
+					}
+					if rID != "" {
+						streamedReasoningByItem[rID] = true
+					} else {
+						streamedReasoningFallback = true
+					}
 					sd := agentcore.StreamDelta{
 						Blocks: []agentcore.ContentBlock{{
-							Kind: agentcore.BlockKindThinking,
-							Text: evt.Delta,
+							Kind:   agentcore.BlockKindThinking,
+							Text:   evt.Delta,
+							ItemID: rID,
 						}},
 					}
-					select {
-					case ch <- sd:
-					case <-ctx.Done():
+					if !send(sd) {
 						return
 					}
 				}
 
 			case "response.function_call_arguments.delta":
-				currentFunctionCall.ArgsBuf.WriteString(evt.Delta)
+				fc := lookupCall(evt.ItemID, evt.OutputIndex)
+				if fc == nil {
+					fc = registerCall(evt.ItemID, evt.OutputIndex, "", "")
+				}
+				fc.argsBuf.WriteString(evt.Delta)
 
 			case "response.output_item.added":
 				var item responsesOutputItem
 				if err := json.Unmarshal(evt.Item, &item); err == nil {
 					if item.Type == "reasoning" {
-						streamedReasoningSummary = false
+						if item.ID != "" {
+							lastReasoningItemID = item.ID
+							streamedReasoningByItem[item.ID] = false
+						} else {
+							streamedReasoningFallback = false
+						}
 					} else if item.Type == "function_call" {
-						currentFunctionCall.ID = item.ID
-						currentFunctionCall.CallID = item.CallID
-						currentFunctionCall.Name = item.Name
-						currentFunctionCall.ArgsBuf.Reset()
+						itemID := item.ID
+						if itemID == "" {
+							itemID = evt.ItemID
+						}
+						registerCall(itemID, evt.OutputIndex, item.CallID, item.Name)
 					}
 				}
 
@@ -436,11 +618,24 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 				var item responsesOutputItem
 				if err := json.Unmarshal(evt.Item, &item); err == nil {
 					if item.Type == "reasoning" && (item.EncryptedContent != "" || len(item.Summary) > 0) {
+						streamed := false
+						if item.ID != "" {
+							if v, ok := streamedReasoningByItem[item.ID]; ok {
+								streamed = v
+								delete(streamedReasoningByItem, item.ID)
+							}
+							if lastReasoningItemID == item.ID {
+								lastReasoningItemID = ""
+							}
+						}
+						if !streamed && streamedReasoningFallback {
+							streamed = true
+							streamedReasoningFallback = false
+						}
 						summary := ""
-						if !streamedReasoningSummary {
+						if !streamed {
 							summary = reasoningSummaryText(item.Summary)
 						}
-						streamedReasoningSummary = false
 						sd := agentcore.StreamDelta{
 							Blocks: []agentcore.ContentBlock{{
 								Kind:      agentcore.BlockKindThinking,
@@ -449,61 +644,91 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 								ItemID:    item.ID,
 							}},
 						}
-						select {
-						case ch <- sd:
-						case <-ctx.Done():
+						if !send(sd) {
 							return
 						}
-					} else if item.Type == "function_call" && item.CallID != "" {
-						args := currentFunctionCall.ArgsBuf.String()
+					} else if item.Type == "function_call" {
+						itemID := item.ID
+						if itemID == "" {
+							itemID = evt.ItemID
+						}
+						fc := lookupCall(itemID, evt.OutputIndex)
+						callID := item.CallID
+						name := item.Name
+						var idx int64
+						var args string
+						if fc != nil {
+							idx = fc.index
+							if callID == "" {
+								callID = fc.callID
+							}
+							if name == "" {
+								name = fc.name
+							}
+							args = fc.argsBuf.String()
+							if fc.itemID != "" {
+								delete(callsByItemID, fc.itemID)
+							}
+							if fc.outputIdx != nil {
+								delete(callsByOutputIdx, *fc.outputIdx)
+							}
+							if lastCall == fc {
+								lastCall = nil
+							}
+						} else {
+							idx = nextCallIndex
+							nextCallIndex++
+						}
 						if args == "" {
 							args = item.Arguments
 						}
-						sd := agentcore.StreamDelta{
-							ToolCalls: []agentcore.ToolCallDelta{
-								{
-									ID:        currentFunctionCall.CallID,
-									Name:      currentFunctionCall.Name,
+						if callID != "" {
+							hasToolCalls = true
+							sd := agentcore.StreamDelta{
+								ToolCalls: []agentcore.ToolCallDelta{{
+									Index:     idx,
+									ID:        callID,
+									Name:      name,
 									Arguments: args,
-								},
-							},
-							Blocks: []agentcore.ContentBlock{
-								{
+								}},
+								Blocks: []agentcore.ContentBlock{{
 									Kind:       agentcore.BlockKindToolCall,
-									ToolCallID: currentFunctionCall.CallID,
-									Name:       currentFunctionCall.Name,
+									ToolCallID: callID,
+									Name:       name,
 									Arguments:  args,
-								},
-							},
-						}
-						select {
-						case ch <- sd:
-						case <-ctx.Done():
-							return
+								}},
+							}
+							if !send(sd) {
+								return
+							}
 						}
 					}
 				}
 
-			case "response.completed":
+			case "response.completed", "response.incomplete":
 				if evt.Usage == nil && evt.Response != nil {
 					evt.Usage = evt.Response.Usage
 				}
+				respObj := evt.Response
+				if respObj == nil && eventType == "response.incomplete" {
+					respObj = &responsesResponse{Status: "incomplete"}
+				} else if respObj == nil {
+					respObj = &responsesResponse{Status: "completed"}
+				}
+				sd := agentcore.StreamDelta{
+					Done:         true,
+					FinishReason: responsesFinishReason(respObj, hasToolCalls),
+				}
 				if evt.Usage != nil {
-					sd := agentcore.StreamDelta{
-						Usage: &agentcore.TokenUsage{
-							PromptTokens:     evt.Usage.InputTokens,
-							CompletionTokens: evt.Usage.OutputTokens,
-							TotalTokens:      evt.Usage.TotalTokens,
-							CacheReadTokens:  evt.Usage.InputTokensDetails.CachedTokens,
-							CacheWriteTokens: evt.Usage.InputTokensDetails.CacheWriteTokens,
-						},
-					}
-					select {
-					case ch <- sd:
-					case <-ctx.Done():
-						return
+					sd.Usage = &agentcore.TokenUsage{
+						PromptTokens:     evt.Usage.InputTokens,
+						CompletionTokens: evt.Usage.OutputTokens,
+						TotalTokens:      evt.Usage.TotalTokens,
+						CacheReadTokens:  evt.Usage.InputTokensDetails.CachedTokens,
+						CacheWriteTokens: evt.Usage.InputTokensDetails.CacheWriteTokens,
 					}
 				}
+				send(sd)
 				return
 			}
 		}
@@ -513,19 +738,35 @@ func (p *Provider) streamResponses(ctx context.Context, req *agentcore.ProviderR
 }
 
 func (p *Provider) buildResponsesRequest(req *agentcore.ProviderRequest, msgs []agentcore.Message, stream bool) responsesRequest {
-	rr := responsesRequest{
-		Model:  req.Model,
-		Input:  ToResponsesInput(msgs),
-		Tools:  ToResponsesTools(req.Tools),
-		Stream: stream,
-		Text:   ToResponsesTextFormat(req.ResponseFormat),
+	if p.config.DisableSystemPrompt {
+		filtered := make([]agentcore.Message, 0, len(msgs))
+		for _, m := range msgs {
+			if m.Role != agentcore.RoleSystem {
+				filtered = append(filtered, m)
+			}
+		}
+		msgs = filtered
 	}
 
+	var instructions string
+	inputMsgs := make([]agentcore.Message, 0, len(msgs))
+	extractedSystem := false
 	for _, m := range msgs {
-		if m.Role == agentcore.RoleSystem {
-			rr.Instructions = m.Content
-			break
+		if m.Role == agentcore.RoleSystem && !extractedSystem {
+			instructions = m.Content
+			extractedSystem = true
+			continue
 		}
+		inputMsgs = append(inputMsgs, m)
+	}
+
+	rr := responsesRequest{
+		Model:        req.Model,
+		Input:        ToResponsesInput(inputMsgs),
+		Instructions: instructions,
+		Tools:        ToResponsesTools(req.Tools),
+		Stream:       stream,
+		Text:         ToResponsesTextFormat(req.ResponseFormat),
 	}
 
 	if req.Temperature > 0 {
@@ -603,6 +844,7 @@ func (p *Provider) convertResponsesOutput(resp *responsesResponse, req *agentcor
 		}
 	}
 
+	out.FinishReason = responsesFinishReason(resp, len(out.ToolCalls) > 0)
 	out.Structured = agentcore.ExtractStructuredContent(out.Content, req.ResponseFormat)
 	return out, nil
 }

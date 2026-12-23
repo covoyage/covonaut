@@ -49,14 +49,17 @@ func teeInit() {
 		}
 		dir = filepath.Join(home, ".covo-agent", "tui-debug")
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
-	f, err := os.Create(filepath.Join(dir, fmt.Sprintf("covo-tui-%d.log", os.Getpid())))
+	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("covo-tui-%d.log", os.Getpid())), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return
 	}
 	teeMu.Lock()
+	if teeFile != nil {
+		_ = teeFile.Close()
+	}
 	teeFile = f
 	teeMu.Unlock()
 	teeActive.Store(true)
@@ -134,7 +137,7 @@ func interceptDSRReply(data []byte) (consumed []byte, handled bool) {
 	if !teeActive.Load() {
 		return data, false
 	}
-	if m := dsrReplyRe.FindIndex(data); m != nil && m[0] == 0 {
+	if m := dsrReplyRe.FindIndex(data); m != nil {
 		row, _ := strconv.Atoi(strings.Split(string(data[m[0]:m[1]]), ";")[0][2:])
 		col := strings.Split(string(data[m[0]:m[1]]), ";")[1]
 		col = strings.TrimRight(col, "R")
@@ -149,7 +152,9 @@ func interceptDSRReply(data []byte) (consumed []byte, handled bool) {
 		}
 		teeMu.RUnlock()
 		_, _ = fmt.Fprint(os.Stderr, "covo-tui-debug: "+entry)
-		rest := data[m[1]:]
+		rest := make([]byte, 0, len(data)-(m[1]-m[0]))
+		rest = append(rest, data[:m[0]]...)
+		rest = append(rest, data[m[1]:]...)
 		return rest, true
 	}
 	return data, false

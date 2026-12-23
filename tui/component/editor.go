@@ -979,6 +979,24 @@ func (e *Editor) insertPastedText(s string) {
 	}
 }
 
+func (e *Editor) clearGhost() {
+	e.mu.Lock()
+	e.ghostText = ""
+	e.mu.Unlock()
+}
+
+func (e *Editor) atFirstRowFocused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.focused && e.row == 0
+}
+
+func (e *Editor) atLastRowFocused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.focused && e.row >= int64(len(e.lines)-1)
+}
+
 func (e *Editor) processKeys(data string) {
 	keys := terminal.ParseKeys(data)
 	if len(keys) == 0 {
@@ -990,95 +1008,95 @@ func (e *Editor) processKeys(data string) {
 		raw := k.Raw
 		switch {
 		case km.Matches(raw, "tui.input.newLine"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.burst.reset()
 			e.insertRune('\n')
 		case km.Matches(raw, "tui.input.submit"):
-			e.ghostText = ""
+			e.clearGhost()
 			if single && e.burst.consumeEnterAsNewline() {
 				e.insertRune('\n')
 				continue
 			}
 			e.submit()
 		case e.handleVimKey(k):
-			e.ghostText = ""
+			e.clearGhost()
 		case km.Matches(raw, "tui.editor.selectAll"):
 			e.SelectAll()
 		case km.Matches(raw, "tui.editor.cursorLeft"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.moveCursor(0, -1)
 		case km.Matches(raw, "tui.editor.cursorRight"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.moveCursor(0, 1)
 		case km.Matches(raw, "tui.editor.cursorUp"):
-			e.ghostText = ""
-			if e.focused && e.row == 0 && e.historyPrev() {
+			e.clearGhost()
+			if e.atFirstRowFocused() && e.historyPrev() {
 			} else {
 				e.moveCursor(-1, 0)
 			}
 		case km.Matches(raw, "tui.editor.cursorDown"):
-			e.ghostText = ""
-			if e.focused && e.row >= int64(len(e.lines)-1) && e.historyNext() {
+			e.clearGhost()
+			if e.atLastRowFocused() && e.historyNext() {
 			} else {
 				e.moveCursor(1, 0)
 			}
 		case km.Matches(raw, "tui.editor.cursorWordLeft"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.moveWord(-1)
 		case km.Matches(raw, "tui.editor.cursorWordRight"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.moveWord(1)
 		case km.Matches(raw, "tui.editor.cursorLineStart"):
+			e.clearGhost()
 			e.mu.Lock()
-			e.ghostText = ""
 			e.allSelected = false
 			e.clearMouseSelectionLocked()
 			e.col = 0
 			e.mu.Unlock()
 		case km.Matches(raw, "tui.editor.cursorLineEnd"):
+			e.clearGhost()
 			e.mu.Lock()
-			e.ghostText = ""
 			e.allSelected = false
 			e.clearMouseSelectionLocked()
 			e.col = int64(len(e.lines[e.row]))
 			e.mu.Unlock()
 		case km.Matches(raw, "tui.editor.deleteCharBackward"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteBackward()
 		case km.Matches(raw, "tui.editor.deleteCharForward"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteForward()
 		case km.Matches(raw, "tui.editor.deleteWordBackward"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteWordBackward()
 		case km.Matches(raw, "tui.editor.deleteWordForward"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteWordForward()
 		case km.Matches(raw, "tui.editor.deleteToLineStart"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteToLineStart()
 		case km.Matches(raw, "tui.editor.deleteToLineEnd"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.deleteToLineEnd()
 		case km.Matches(raw, "tui.editor.yank"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.yank()
 		case km.Matches(raw, "tui.editor.yankPop"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.yankPop()
 		case km.Matches(raw, "tui.editor.undo"):
-			e.ghostText = ""
+			e.clearGhost()
 			e.undo()
 		case km.Matches(raw, "tui.editor.redo"):
-			e.ghostText = ""
-			e.ghostText = ""
+			e.clearGhost()
+			e.clearGhost()
 			e.redo()
 		default:
 			if k.Rune == '\n' || k.Rune == '\r' {
 				continue
 			}
 			if k.IsPrintable() {
-				e.ghostText = ""
+				e.clearGhost()
 				if single {
 					e.burst.notePlain()
 				} else {
@@ -1683,7 +1701,8 @@ func (e *Editor) yankPop() {
 	}
 	e.pushSnapshotLocked()
 	prev := e.killRing[e.killIndex]
-	e.removeBeforeCursorLocked(int64(len([]rune(prev))))
+	encoded := e.encodeChipsLocked(prev)
+	e.removeBeforeCursorLocked(int64(len([]rune(encoded))))
 	e.killIndex--
 	if e.killIndex < 0 {
 		e.killIndex = int64(len(e.killRing) - 1)

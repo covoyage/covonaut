@@ -82,3 +82,49 @@ func TestRunSequentialAgents(t *testing.T) {
 		t.Fatalf("got %q want %q", out, want)
 	}
 }
+
+func TestMessageBus_ConcurrentPublishAndDoubleCancel(t *testing.T) {
+	b := NewMessageBus()
+	_, cancel := b.Subscribe("t1", 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			b.Publish("t1", Message{Role: RoleUser, Content: "msg"})
+		}
+	}()
+	cancel()
+	cancel() // must not double-close panic
+	<-done
+}
+
+func TestStreamMergeAndMapCancelOnStop(t *testing.T) {
+	src := NewStreamReader[int](4)
+	mapped := Map(src, func(v int) (int, error) {
+		return 0, context.Canceled
+	})
+	src.Send(1)
+	_, err := mapped.Collect()
+	if err != context.Canceled {
+		t.Fatalf("Map err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-src.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Map did not cancel src on fn error")
+	}
+
+	r1 := NewStreamReader[int](1)
+	r2 := NewStreamReader[int](1)
+	merged := Merge(r1, r2)
+	r1.Send(42)
+	if v, ok := merged.Recv(); !ok || v != 42 {
+		t.Fatalf("merged.Recv = (%d, %v)", v, ok)
+	}
+	merged.Cancel()
+	select {
+	case <-r2.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Merge did not cancel sibling reader when output cancelled")
+	}
+}

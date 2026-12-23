@@ -92,3 +92,30 @@ func TestProviderFailureRetryBudgetSpansFailoverTargets(t *testing.T) {
 		t.Fatalf("target changes reset the logical request retry budget: calls=%d error=%v", calls, err)
 	}
 }
+
+func TestNewHTTPProviderFailureIncludesCodeAndClassifies4xx(t *testing.T) {
+	qwenErr := NewHTTPProviderFailure("", 400, []byte(`{"code":"InvalidParameter","message":"invalid model"}`), nil)
+	if !strings.Contains(qwenErr.Error(), "InvalidParameter") {
+		t.Fatalf("expected vendor code in error string, got %q", qwenErr.Error())
+	}
+
+	anthropicBilling := NewHTTPProviderFailure("anthropic", 400, []byte(`{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}`), nil)
+	var failure *ProviderFailure
+	if !errors.As(anthropicBilling, &failure) || failure.reason != "billing" || failure.retryable {
+		t.Fatalf("expected billing non-retryable, got %+v", failure)
+	}
+
+	badReq := NewHTTPProviderFailure("", 400, []byte(`{"error":{"message":"invalid connection parameter"}}`), nil)
+	if IsRetryableError(badReq) {
+		t.Fatalf("expected HTTP 400 not to match retryablePatterns: %v", badReq)
+	}
+
+	unprocessable := NewHTTPProviderFailure("", 422, []byte(`{"error":"timeout field must be positive"}`), nil)
+	if IsRetryableError(unprocessable) {
+		t.Fatalf("expected HTTP 422 not to match retryablePatterns: %v", unprocessable)
+	}
+	var pf *ProviderFailure
+	if !errors.As(unprocessable, &pf) || pf.message != "timeout field must be positive" {
+		t.Fatalf("expected string error body parsed, got %+v", pf)
+	}
+}

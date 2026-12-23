@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"sync"
 	"testing"
 )
 
@@ -215,4 +216,112 @@ func TestInterruptableGraph_Run_NodeError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
+}
+
+func TestInterruptableGraph_SiblingInterruptsAndStateAndEmptyOutput(t *testing.T) {
+	g := NewGraph()
+	var mu sync.Mutex
+	runs := map[string]int{}
+	makeStep := func(name, out string) Step {
+		return &testStep{name: name, fn: func(ctx context.Context, input string) (string, error) {
+			if GetGraphState(ctx) == nil {
+				t.Errorf("node %s expected GraphState in context", name)
+			}
+			mu.Lock()
+			runs[name]++
+			mu.Unlock()
+			return out, nil
+		}}
+	}
+	_ = g.AddNode("start", makeStep("start", ""))
+	_ = g.AddNode("b", makeStep("b", "B"))
+	_ = g.AddNode("c", makeStep("c", "C"))
+	_ = g.AddEdge("start", "b")
+	_ = g.AddEdge("start", "c")
+	cg, err := g.Compile(CompileOptions{
+		EntryNode: "start",
+		StateFn:   func(_ context.Context) *GraphState { return NewGraphState() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ig := NewInterruptableGraph(cg, NewMemoryCheckpointStore())
+	ig.SetInterrupt("b", InterruptConfig{After: true})
+
+	_, ir, err := ig.Run(context.Background(), "initial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ir == nil || ir.NodeName != "b" || ir.Phase != "after" {
+		t.Fatalf("unexpected interrupt: %+v", ir)
+	}
+	out, ir2, err := ig.Resume(context.Background(), ir.CheckpointID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ir2 != nil {
+		t.Fatalf("unexpected second interrupt: %+v", ir2)
+	}
+	if out != "B\n---\nC" {
+		t.Fatalf("out = %q, want B\\n---\\nC", out)
+	}
+	if runs["start"] != 1 || runs["b"] != 1 || runs["c"] != 1 {
+		t.Fatalf("unexpected run counts: %#v", runs)
+	}
+}
+
+func TestInterruptableGraph_BeforeInterruptDoesNotRerunSibling(t *testing.T) {
+	g := NewGraph()
+	runs := map[string]int{}
+	makeStep := func(name, out string) Step {
+		return &testStep{name: name, fn: func(_ context.Context, _ string) (string, error) {
+			runs[name]++
+			return out, nil
+		}}
+	}
+	_ = g.AddNode("start", makeStep("start", "S"))
+	_ = g.AddNode("a", makeStep("a", "A"))
+	_ = g.AddNode("b", makeStep("b", "B"))
+	_ = g.AddEdge("start", "a")
+	_ = g.AddEdge("start", "b")
+	cg, _ := g.Compile(CompileOptions{EntryNode: "start"})
+	ig := NewInterruptableGraph(cg, NewMemoryCheckpointStore())
+	ig.SetInterrupt("b", InterruptConfig{Before: true})
+
+	_, ir, err := ig.Run(context.Background(), "in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ir == nil || ir.NodeName != "b" || ir.Phase != "before" {
+		t.Fatalf("unexpected interrupt: %+v", ir)
+	}
+	out, _, err := ig.Resume(context.Background(), ir.CheckpointID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "A\n---\nB" {
+		t.Fatalf("out = %q", out)
+	}
+	if runs["start"] != 1 || runs["a"] != 1 || runs["b"] != 1 {
+		t.Fatalf("expected each node once, got %#v", runs)
+	}
+}
+
+func TestInterruptableGraph_ConcurrentRuns(t *testing.T) {
+	g := NewGraph()
+	_ = g.AddNode("a", identityStep("a"))
+	cg, _ := g.Compile(CompileOptions{EntryNode: "a"})
+	ig := NewInterruptableGraph(cg, NewMemoryCheckpointStore())
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(v string) {
+			defer wg.Done()
+			out, _, err := ig.Run(context.Background(), v)
+			if err != nil || out != v {
+				t.Errorf("got (%q, %v), want %q", out, err, v)
+			}
+		}(string(rune('a' + i)))
+	}
+	wg.Wait()
 }

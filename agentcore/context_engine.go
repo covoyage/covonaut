@@ -83,6 +83,7 @@ type ContextEngineConfig struct {
 	CompressionProvider  Provider
 	CompressionBaseURL   string
 	CompressionAPIKey    string
+	antiThrashDisabled   bool
 }
 
 // EngineRegistry manages registered context engine factories.
@@ -147,12 +148,14 @@ type CompressorEngine struct {
 	apiKey              string
 	provider            Provider
 	contextLength       int64
+	reserveTokens       int64
 	thresholdTokens     int64
 	thresholdPercent    float64
 	protectFirstN       int
 	keepRecentTokens    int64
 	structured          bool
 	autoCompactLimit    int64
+	antiThrashDisabled  bool
 	compressionModel    string
 	compressionProvider Provider
 	compressionBaseURL  string
@@ -170,11 +173,13 @@ func NewCompressorEngine(cfg ContextEngineConfig) ContextEngine {
 		apiKey:              cfg.APIKey,
 		provider:            cfg.Provider,
 		contextLength:       cfg.ContextWindow,
+		reserveTokens:       cfg.ReserveTokens,
 		thresholdPercent:    cfg.CompressionThreshold,
 		protectFirstN:       cfg.ProtectFirstN,
 		keepRecentTokens:    cfg.KeepRecentTokens,
 		structured:          cfg.StructuredCompaction,
 		autoCompactLimit:    cfg.AutoCompactLimit,
+		antiThrashDisabled:  cfg.antiThrashDisabled,
 		compressionModel:    cfg.CompressionModel,
 		compressionProvider: cfg.CompressionProvider,
 		compressionBaseURL:  cfg.CompressionBaseURL,
@@ -189,7 +194,9 @@ func (e *CompressorEngine) Name() string {
 
 func (e *CompressorEngine) OnSessionStart(ctx context.Context, model string, contextLength int64) {
 	e.model = model
-	e.contextLength = contextLength
+	if e.compressionModel == "" || e.contextLength <= 0 {
+		e.contextLength = contextLength
+	}
 	if e.thresholdPercent > 0 {
 		e.thresholdTokens = int64(float64(contextLength) * e.thresholdPercent)
 	}
@@ -207,12 +214,10 @@ func (e *CompressorEngine) UpdateFromResponse(usage TokenUsage) {
 }
 
 func (e *CompressorEngine) ShouldCompact(msgs []Message, toolDefs []ToolDefinition, contextWindow int64) bool {
-	return shouldCompact(msgs, toolDefs, contextWindow, 0, e.thresholdPercent, e.autoCompactLimit, e.state)
+	return shouldCompactWithAntiThrash(msgs, toolDefs, contextWindow, e.reserveTokens, e.thresholdPercent, e.autoCompactLimit, e.state, !e.antiThrashDisabled)
 }
 
 func (e *CompressorEngine) Compress(ctx context.Context, msgs []Message, focusTopic string) ([]Message, int64, error) {
-	displayTokens := EstimateMessagesTokens(msgs)
-
 	tmpState := NewState()
 	tmpState.ReplaceMessages(msgs)
 
@@ -240,20 +245,7 @@ func (e *CompressorEngine) Compress(ctx context.Context, msgs []Message, focusTo
 	}
 
 	e.compressionCnt++
-	result := tmpState.Messages()
-	newTokens := EstimateMessagesTokens(result)
-	saved := displayTokens - newTokens
-
-	if displayTokens > 0 {
-		e.state.lastSavingsPct = float64(saved) / float64(displayTokens) * 100
-		if e.state.lastSavingsPct < 10 {
-			e.state.ineffectiveCompactions++
-		} else {
-			e.state.ineffectiveCompactions = 0
-		}
-	}
-
-	return result, cut, nil
+	return tmpState.Messages(), cut, nil
 }
 
 func (e *CompressorEngine) GetToolSchemas() []ToolDefinition {

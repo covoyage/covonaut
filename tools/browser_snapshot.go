@@ -318,7 +318,7 @@ func GeneratePageSnapshot(ctx context.Context, full bool, refMapper *RefMapper, 
 		}
 
 		if len(ariaText) > 8000 {
-			ariaText = ariaText[:8000] + "\n\n[... aria snapshot truncated to 8000 chars]"
+			ariaText = truncateUTF8Prefix(ariaText, 8000) + "\n\n[... aria snapshot truncated to 8000 chars]"
 		}
 		return ariaText, nil
 	}
@@ -342,7 +342,7 @@ func GeneratePageSnapshot(ctx context.Context, full bool, refMapper *RefMapper, 
 	}
 
 	if len(result.Text) > 8000 {
-		result.Text = result.Text[:8000] + "\n\n[... snapshot truncated to 8000 chars]"
+		result.Text = truncateUTF8Prefix(result.Text, 8000) + "\n\n[... snapshot truncated to 8000 chars]"
 	}
 
 	return result.Text, nil
@@ -418,10 +418,17 @@ func isInteractiveRole(role string) bool {
 }
 
 func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }
 
 type jsNode struct {
@@ -613,7 +620,10 @@ func generateAriaSnapshot(ctx context.Context) (string, error) {
 
 	var walk func(n *accessibility.Node, depth int)
 	walk = func(n *accessibility.Node, depth int) {
-		if n == nil || n.Ignored {
+		if n == nil {
+			return
+		}
+		if n.Ignored {
 			for _, child := range childMap[n.NodeID] {
 				walk(child, depth)
 			}
@@ -638,12 +648,6 @@ func generateAriaSnapshot(ctx context.Context) (string, error) {
 			return
 		}
 
-		nodeName := extractAXValue(n.Name)
-		nodeValue := extractAXValue(n.Value)
-
-		refCounter++
-		ref := "@e" + strconv.Itoa(refCounter)
-
 		show := INTERACTIVE_ROLES[roleName]
 		if !show {
 			for _, child := range childMap[n.NodeID] {
@@ -651,6 +655,12 @@ func generateAriaSnapshot(ctx context.Context) (string, error) {
 			}
 			return
 		}
+
+		nodeName := extractAXValue(n.Name)
+		nodeValue := extractAXValue(n.Value)
+
+		refCounter++
+		ref := "@e" + strconv.Itoa(refCounter)
 
 		indent := strings.Repeat("  ", depth)
 		line := indent + ref + " " + roleName

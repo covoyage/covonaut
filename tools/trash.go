@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,18 @@ const trashDirEnv = "COVO_TRASH_DIR"
 // TrashPath moves path into the platform trash instead of unlinking it.
 // It never falls back to permanent deletion.
 func TrashPath(path string) error {
+	return TrashPathContext(context.Background(), path)
+}
+
+// TrashPathContext moves path into the platform trash honoring ctx cancellation.
+// It never falls back to permanent deletion.
+func TrashPathContext(ctx context.Context, path string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("path is required")
 	}
@@ -31,24 +44,60 @@ func TrashPath(path string) error {
 	if override := strings.TrimSpace(os.Getenv(trashDirEnv)); override != "" {
 		return moveToDir(abs, override)
 	}
-	return trashPathPlatform(abs, info)
+	return trashPathPlatform(ctx, abs, info)
+}
+
+func resolveComparablePath(abs string, isSymlink bool) string {
+	clean := filepath.Clean(abs)
+	if isSymlink {
+		dir := filepath.Dir(clean)
+		if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Clean(filepath.Join(evalDir, filepath.Base(clean)))
+		}
+		return clean
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(eval)
+	}
+	dir := filepath.Dir(clean)
+	if evalDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(filepath.Join(evalDir, filepath.Base(clean)))
+	}
+	return clean
+}
+
+func samePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return resolveComparablePath(a, false) == resolveComparablePath(b, false)
 }
 
 func rejectDangerousTrashTarget(abs string, info os.FileInfo) error {
-	if abs == string(filepath.Separator) || abs == filepath.VolumeName(abs)+string(filepath.Separator) {
+	isSymlink := info != nil && info.Mode()&os.ModeSymlink != 0
+	resolved := resolveComparablePath(abs, isSymlink)
+	isRoot := func(p string) bool {
+		return p == string(filepath.Separator) || p == filepath.VolumeName(p)+string(filepath.Separator)
+	}
+	if isRoot(abs) || isRoot(resolved) {
 		return fmt.Errorf("refusing to trash filesystem root %s", abs)
 	}
 	if cwd, err := os.Getwd(); err == nil {
-		if cwdAbs, err := filepath.Abs(cwd); err == nil && abs == cwdAbs {
-			return fmt.Errorf("refusing to trash the current working directory")
+		if cwdAbs, err := filepath.Abs(cwd); err == nil {
+			cwdResolved := resolveComparablePath(cwdAbs, false)
+			if abs == cwdAbs || resolved == cwdAbs || resolved == cwdResolved {
+				return fmt.Errorf("refusing to trash the current working directory")
+			}
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		if homeAbs, err := filepath.Abs(home); err == nil && abs == homeAbs {
-			return fmt.Errorf("refusing to trash the home directory")
+		if homeAbs, err := filepath.Abs(home); err == nil {
+			homeResolved := resolveComparablePath(homeAbs, false)
+			if abs == homeAbs || resolved == homeAbs || resolved == homeResolved {
+				return fmt.Errorf("refusing to trash the home directory")
+			}
 		}
 	}
-	_ = info
 	return nil
 }
 

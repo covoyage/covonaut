@@ -122,17 +122,25 @@ func (p *FuzzyContentProvider) previewLen() int64 {
 
 func previewText(s string, max int64) string {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\t", " ")
-	if int64(len(s)) <= max {
+	runes := []rune(s)
+	if int64(len(runes)) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	return string(runes[:max]) + "…"
 }
 
 func makeExcerpt(body string, start, end, max int64) string {
+	runes := []rune(body)
+	b := int64(len(runes))
+	if start < 0 {
+		start = 0
+	}
+	if end > b {
+		end = b
+	}
 	if end-start > max {
 		end = start + max
 	}
-	b := int64(len(body))
 	lo := start - max/2
 	if lo < 0 {
 		lo = 0
@@ -141,7 +149,7 @@ func makeExcerpt(body string, start, end, max int64) string {
 	if hi > b {
 		hi = b
 	}
-	out := body[lo:hi]
+	out := string(runes[lo:hi])
 	out = strings.ReplaceAll(strings.ReplaceAll(out, "\n", " "), "\t", " ")
 	if lo > 0 {
 		out = "…" + out

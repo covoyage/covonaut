@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,21 +24,24 @@ type FirecrawlProvider struct {
 func NewFirecrawlProvider() *FirecrawlProvider {
 	ttl := 300
 	if envTTL := os.Getenv("FIRECRAWL_BROWSER_TTL"); envTTL != "" {
-		if t, err := strconv.Atoi(envTTL); err == nil {
+		if t, err := strconv.Atoi(envTTL); err == nil && t > 0 {
 			ttl = t
 		}
 	}
 
 	apiURL := "https://api.firecrawl.dev"
 	if envURL := os.Getenv("FIRECRAWL_API_URL"); envURL != "" {
-		apiURL = envURL
+		apiURL = strings.TrimRight(envURL, "/")
 	}
 
 	return &FirecrawlProvider{
-		apiKey:     os.Getenv("FIRECRAWL_API_KEY"),
-		apiURL:     apiURL,
-		ttl:        ttl,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		apiKey: os.Getenv("FIRECRAWL_API_KEY"),
+		apiURL: apiURL,
+		ttl:    ttl,
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: util.StripAuthOnCrossHostRedirect,
+		},
 	}
 }
 
@@ -72,12 +78,12 @@ func (p *FirecrawlProvider) CreateSession(taskID string) (map[string]string, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBytes))
 		return nil, fmt.Errorf("firecrawl API error %d: %s", resp.StatusCode, string(body))
 	}
 
 	var result map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxProviderResponseBytes)).Decode(&result); err != nil {
 		return nil, err
 	}
 
@@ -91,7 +97,7 @@ func (p *FirecrawlProvider) CreateSession(taskID string) (map[string]string, err
 }
 
 func (p *FirecrawlProvider) CloseSession(sessionID string) error {
-	req, err := http.NewRequest("DELETE", fmt.Sprintf("%s/v2/browser/%s", p.apiURL, sessionID), nil)
+	req, err := http.NewRequest("DELETE", fmt.Sprintf("%s/v2/browser/%s", strings.TrimRight(p.apiURL, "/"), url.PathEscape(sessionID)), nil)
 	if err != nil {
 		return err
 	}
@@ -105,7 +111,7 @@ func (p *FirecrawlProvider) CloseSession(sessionID string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBytes))
 		return fmt.Errorf("firecrawl close error %d: %s", resp.StatusCode, string(body))
 	}
 

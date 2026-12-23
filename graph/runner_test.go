@@ -2,8 +2,12 @@ package graph
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/covoyage/covonaut/agentcore"
 )
 
 // ---- NewDAGRunner ----
@@ -326,4 +330,93 @@ func TestRunner_Pregel_Error(t *testing.T) {
 	r := NewPregelRunner(cpg, &state)
 	_, err := r.Run(context.Background(), "input")
 	_ = err
+}
+
+type funcStreamStep struct {
+	fn func(ctx context.Context, in *agentcore.StreamReader[string]) (*agentcore.StreamReader[string], error)
+}
+
+func (f funcStreamStep) RunStream(ctx context.Context, in *agentcore.StreamReader[string]) (*agentcore.StreamReader[string], error) {
+	return f.fn(ctx, in)
+}
+
+func TestRunner_RunStream_FanOutAndStreamTerminal(t *testing.T) {
+	g := NewGraph()
+	_ = g.AddStreamNode("src", funcStreamStep{fn: func(_ context.Context, _ *agentcore.StreamReader[string]) (*agentcore.StreamReader[string], error) {
+		s := agentcore.NewStreamReader[string](2)
+		s.Send("x")
+		s.Send("y")
+		s.Close()
+		return s, nil
+	}})
+	_ = g.AddStreamNode("left", funcStreamStep{fn: func(_ context.Context, in *agentcore.StreamReader[string]) (*agentcore.StreamReader[string], error) {
+		return agentcore.Map(in, func(v string) (string, error) { return "L:" + v, nil }), nil
+	}})
+	_ = g.AddStreamNode("right", funcStreamStep{fn: func(_ context.Context, in *agentcore.StreamReader[string]) (*agentcore.StreamReader[string], error) {
+		return agentcore.Map(in, func(v string) (string, error) { return "R:" + v, nil }), nil
+	}})
+	_ = g.AddEdge("src", "left")
+	_ = g.AddEdge("src", "right")
+	cg, err := g.Compile(CompileOptions{EntryNode: "src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := NewDAGRunner(cg).RunStream(context.Background(), "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := stream.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, item := range items {
+		got[item] = true
+	}
+	for _, want := range []string{"L:x", "L:y", "R:x", "R:y"} {
+		if !got[want] {
+			t.Fatalf("missing %q in fan-out stream output: %v", want, items)
+		}
+	}
+}
+
+type failingCheckpointStore struct {
+	*MemoryCheckpointStore
+	err error
+}
+
+func (f failingCheckpointStore) Save(context.Context, Checkpoint) error {
+	return f.err
+}
+
+func TestRunner_Pregel_InputAndCheckpointErrorAndConcurrency(t *testing.T) {
+	pg := NewPregelGraph()
+	_ = pg.AddNode("a", func(_ context.Context, s PregelState) (PregelState, error) {
+		s["echo"] = s.GetString("input")
+		return s, nil
+	})
+	cpg, _ := pg.Compile("a")
+
+	state := PregelState{}
+	r := NewPregelRunner(cpg, &state)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(v string) {
+			defer wg.Done()
+			if _, err := r.Run(context.Background(), v); err != nil {
+				t.Errorf("concurrent run failed: %v", err)
+			}
+		}(string(rune('a' + i)))
+	}
+	wg.Wait()
+	if state.GetString("echo") == "" {
+		t.Fatalf("expected input propagated to state, got %#v", state)
+	}
+
+	saveErr := errors.New("disk full")
+	rFail := NewPregelRunner(cpg, &state, RunnerConfig{Store: failingCheckpointStore{MemoryCheckpointStore: NewMemoryCheckpointStore(), err: saveErr}})
+	if _, err := rFail.Run(context.Background(), "hello"); err == nil || !errors.Is(err, saveErr) {
+		t.Fatalf("expected checkpoint save error, got %v", err)
+	}
 }

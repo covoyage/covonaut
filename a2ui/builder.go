@@ -142,8 +142,16 @@ func Divider(id string) Component {
 }
 
 // Button creates a Button with the given label text and action.
+// Note: kept for compatibility with callers using the "text" property; for
+// strict A2UI v0.9.1 basic-catalog composition use ButtonChild.
 func Button(id string, text any, action Action) Component {
 	return NewComponent(id, "Button", map[string]any{"text": text, "action": action})
+}
+
+// ButtonChild creates a Button referencing a child component ID per the A2UI
+// v0.9.1 basic catalog schema.
+func ButtonChild(id, child string, action Action) Component {
+	return NewComponent(id, "Button", map[string]any{"child": child, "action": action})
 }
 
 // TextField creates a text input bound to the given data-model path.

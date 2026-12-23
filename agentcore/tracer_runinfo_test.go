@@ -62,7 +62,7 @@ func TestAgentToolReceivesChildRunInfoWithoutTracer(t *testing.T) {
 
 func TestResumeEventsHaveRootRunInfo(t *testing.T) {
 	agent := New(StubConfig(&guardrailRejectProvider{}))
-	agent.interrupted = &InterruptReason{Reason: "pause"}
+	agent.state.SetInterruptReason(&InterruptReason{Reason: "pause"})
 	agent.state.SetStatus(StatusInterrupted)
 	var info RunInfo
 	agent.On(EventAgentStart, func(event Event) {

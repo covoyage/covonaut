@@ -12,7 +12,9 @@ func TerminalProbe(app *chat.ChatApp) (terminal.Capabilities, bool) {
 	if app == nil {
 		return terminal.Capabilities{}, false
 	}
-	if ph, ok := app.Host().(interface{ TerminalProbe() (terminal.Capabilities, bool) }); ok {
+	if ph, ok := app.Host().(interface {
+		TerminalProbe() (terminal.Capabilities, bool)
+	}); ok {
 		return ph.TerminalProbe()
 	}
 	return terminal.Capabilities{}, false

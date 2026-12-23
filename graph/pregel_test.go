@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"context"
 	"testing"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -91,7 +92,7 @@ func TestPregelState_GetMessages(t *testing.T) {
 
 func TestPregelState_Clone_TypedMapsAndSlices(t *testing.T) {
 	original := PregelState{
-		"strMap":  map[string]string{"a": "1", "b": "2"},
+		"strMap":   map[string]string{"a": "1", "b": "2"},
 		"strSlice": []string{"x", "y", "z"},
 		"intSlice": []int{1, 2, 3},
 	}
@@ -125,5 +126,98 @@ func TestPregelState_Clone_NilValue(t *testing.T) {
 	cloned := original.Clone()
 	if cloned["nil"] != nil {
 		t.Fatal("Clone() did not preserve nil value")
+	}
+}
+
+func TestPregelState_Clone_TypedNilElementsAndCycleAndStruct(t *testing.T) {
+	type payload struct {
+		Tags []string
+		Meta map[string]int
+	}
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	cyclicSlice := make([]any, 1)
+	cyclicSlice[0] = cyclicSlice
+	var nilPtr *int
+	original := PregelState{
+		"nilSliceElems": []any{nil, "ok"},
+		"ptrSlice":      []*int{nilPtr},
+		"ptrMap":        map[string]*int{"nil": nilPtr},
+		"cycleMap":      cyclicMap,
+		"cycleSlice":    cyclicSlice,
+		"struct":        payload{Tags: []string{"a"}, Meta: map[string]int{"x": 1}},
+	}
+	cloned := original.Clone()
+	if cloned["ptrSlice"].([]*int)[0] != nil {
+		t.Fatal("expected nil pointer element preserved")
+	}
+	if _, ok := cloned["ptrMap"].(map[string]*int)["nil"]; !ok {
+		t.Fatal("expected nil map entry preserved")
+	}
+	cm := cloned["cycleMap"].(map[string]any)
+	cm["mut"] = true
+	if _, leaked := cyclicMap["mut"]; leaked {
+		t.Fatal("cyclic map mutation leaked")
+	}
+	p := cloned["struct"].(payload)
+	p.Tags[0] = "changed"
+	p.Meta["x"] = 99
+	origP := original["struct"].(payload)
+	if origP.Tags[0] == "changed" || origP.Meta["x"] == 99 {
+		t.Fatal("struct mutable field mutation leaked")
+	}
+}
+
+func TestCompiledPregelGraph_DeterministicMergeAndAllActiveBeforeEnd(t *testing.T) {
+	pg := NewPregelGraph()
+	_ = pg.AddNode("start", func(_ context.Context, s PregelState) (PregelState, error) { return s, nil })
+	_ = pg.AddNode("a", func(_ context.Context, s PregelState) (PregelState, error) {
+		s["winner"] = "a"
+		s["from_a"] = true
+		return s, nil
+	})
+	_ = pg.AddNode("b", func(_ context.Context, s PregelState) (PregelState, error) {
+		s["winner"] = "b"
+		s["from_b"] = true
+		return s, nil
+	})
+	_ = pg.AddEdge("start", "b")
+	_ = pg.AddEdge("start", "a")
+	_ = pg.AddEdge("a", PregelEnd)
+	_ = pg.AddEdge("b", PregelEnd)
+
+	cpg, err := pg.Compile("start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cpg.Run(context.Background(), PregelState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.GetString("winner") != "b" || out["from_a"] != true || out["from_b"] != true {
+		t.Fatalf("unexpected merged state: %#v", out)
+	}
+}
+
+func TestCompiledPregelGraph_SnapshotOnCompile(t *testing.T) {
+	pg := NewPregelGraph()
+	_ = pg.AddNode("a", func(_ context.Context, s PregelState) (PregelState, error) {
+		s["output"] = "orig"
+		return s, nil
+	})
+	cpg, err := pg.Compile("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg.nodes["a"] = func(_ context.Context, s PregelState) (PregelState, error) {
+		s["output"] = "mutated"
+		return s, nil
+	}
+	out, err := cpg.RunString(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "orig" {
+		t.Fatalf("out = %q, want orig", out)
 	}
 }

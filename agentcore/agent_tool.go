@@ -45,6 +45,7 @@ func AgentAsTool(cfg Config) *Tool {
 				return nil, fmt.Errorf("agent tool %s requires non-empty input", name)
 			}
 			agent := New(cfg)
+			defer agent.Close()
 			result, err := agent.Run(ctx, params.Input)
 			if err != nil {
 				return nil, WrapNodeError(err, "agent_tool:"+name)
@@ -75,6 +76,7 @@ func AgentAsToolWithEventBus(cfg Config, parentBus *EventBus) *Tool {
 		}
 
 		agent := New(cfg)
+		defer agent.Close()
 		if parentBus != nil {
 			agent.SetEventBus(parentBus)
 		}

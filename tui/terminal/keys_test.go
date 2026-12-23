@@ -64,12 +64,12 @@ func TestMatchesKeyModifierNoise(t *testing.T) {
 		data string
 		key  KeyID
 	}{
-		{"\x1b[99;5u", "ctrl+c"},    // kitty ctrl+c, no noise
-		{"\x1b[99;69u", "ctrl+c"},   // + caps lock (64)
-		{"\x1b[99;133u", "ctrl+c"},  // + num lock (128)
-		{"\x1b[99;37u", "ctrl+c"},   // + meta (32)
-		{"\x1b[99;21u", "ctrl+c"},   // + hyper (16)
-		{"\x1b[99;85u", "ctrl+c"},   // + caps(64)+hyper(16)
+		{"\x1b[99;5u", "ctrl+c"},   // kitty ctrl+c, no noise
+		{"\x1b[99;69u", "ctrl+c"},  // + caps lock (64)
+		{"\x1b[99;133u", "ctrl+c"}, // + num lock (128)
+		{"\x1b[99;37u", "ctrl+c"},  // + meta (32)
+		{"\x1b[99;21u", "ctrl+c"},  // + hyper (16)
+		{"\x1b[99;85u", "ctrl+c"},  // + caps(64)+hyper(16)
 	}
 	for _, c := range pos {
 		if !MatchesKey(c.data, c.key) {
@@ -82,7 +82,7 @@ func TestMatchesKeyModifierNoise(t *testing.T) {
 		data string
 		key  KeyID
 	}{
-		{"\x1b[13;3u", "enter"},     // alt+enter, not enter
+		{"\x1b[13;3u", "enter"},      // alt+enter, not enter
 		{"\x1b[13;6u", "ctrl+enter"}, // ctrl+shift+enter, not ctrl+enter
 		{"\x1b[9;2u", "tab"},         // shift+tab, not tab
 		{"\x1b[1;5p", "ctrl+p"},      // unknown final byte, no Name match

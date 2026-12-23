@@ -21,11 +21,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/covoyage/covonaut/tui"
+	"github.com/covoyage/covonaut/tui/chat"
+	"github.com/covoyage/covonaut/tui/component"
 	core "github.com/covoyage/covonaut/tui/core"
 	"github.com/covoyage/covonaut/tui/terminal"
-	"github.com/covoyage/covonaut/tui/component"
-	"github.com/covoyage/covonaut/tui/chat"
-	"github.com/covoyage/covonaut/tui"
 )
 
 func main() {

@@ -339,3 +339,154 @@ func TestProviderComplete_MergesExtraHeaders(t *testing.T) {
 		t.Fatalf("User-Agent = %q", gotHeaders.Get("User-Agent"))
 	}
 }
+
+func TestConvertMessages_MultiSystemToolUserRoleNullAndThoughtSignature(t *testing.T) {
+	system, contents := ConvertMessages([]agentcore.Message{
+		{Role: agentcore.RoleSystem, Content: "sys1"},
+		{Role: agentcore.RoleSystem, Content: "sys2"},
+		{Role: agentcore.RoleUser, Content: "u1"},
+		{Role: agentcore.RoleUser, Content: "u2"},
+		{
+			Role: agentcore.RoleAssistant,
+			Blocks: []agentcore.ContentBlock{
+				{Kind: agentcore.BlockKindThinking, Signature: "thought_sig_only"},
+				{Kind: agentcore.BlockKindToolCall, ToolCallID: "c1", Name: "lookup", Signature: "fc_sig"},
+			},
+			ToolCalls: []agentcore.ToolCall{{ID: "c1", Name: "lookup", Arguments: `{"q":"a"}`}},
+		},
+		{
+			Role:       agentcore.RoleTool,
+			ToolCallID: "c1",
+			Name:       "lookup",
+			Content:    "null",
+			Blocks:     []agentcore.ContentBlock{{Kind: agentcore.BlockKindImage, URL: "DATA:image/png;charset=utf-8;BASE64,aGVsbG8="}},
+		},
+	})
+	if system == nil || len(system.Parts) != 1 || system.Parts[0].Text != "sys1\n\nsys2" {
+		t.Fatalf("system = %+v", system)
+	}
+	if len(contents) != 3 {
+		t.Fatalf("expected consecutive user messages merged (3 contents), got %d: %+v", len(contents), contents)
+	}
+	if contents[0].Role != "user" || len(contents[0].Parts) != 2 {
+		t.Fatalf("contents[0] = %+v", contents[0])
+	}
+	if contents[1].Role != "model" || len(contents[1].Parts) != 2 {
+		t.Fatalf("contents[1] = %+v", contents[1])
+	}
+	if !contents[1].Parts[0].Thought || contents[1].Parts[0].ThoughtSignature != "thought_sig_only" {
+		t.Fatalf("empty-text thought signature lost: %+v", contents[1].Parts[0])
+	}
+	if contents[1].Parts[1].FunctionCall == nil || contents[1].Parts[1].ThoughtSignature != "fc_sig" {
+		t.Fatalf("functionCall signature lost: %+v", contents[1].Parts[1])
+	}
+	if contents[2].Role != "user" || len(contents[2].Parts) != 2 {
+		t.Fatalf("expected tool role=user with functionResponse + inlineData, got %+v", contents[2])
+	}
+	fr := contents[2].Parts[0].FunctionResponse
+	if fr == nil || fr.Response == nil {
+		t.Fatalf("expected non-nil response map for JSON null, got %+v", fr)
+	}
+	if _, exists := fr.Response["result"]; !exists || fr.Response["result"] != nil {
+		t.Fatalf("expected {result:nil}, got %#v", fr.Response)
+	}
+	if contents[2].Parts[1].InlineData == nil || contents[2].Parts[1].InlineData.MIMEType != "image/png" {
+		t.Fatalf("expected inline image part, got %+v", contents[2].Parts[1])
+	}
+}
+
+func TestProvider_ThoughtsUsageFallbackIDsFinishReasonAndStreamError(t *testing.T) {
+	var gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"candidates":[{
+				"finishReason":"MAX_TOKENS",
+				"content":{"parts":[
+					{"text":"","thought":true,"thoughtSignature":"sig_empty"},
+					{"functionCall":{"name":"dup","args":{}}},
+					{"functionCall":{"name":"dup","args":{}}}
+				]}
+			}],
+			"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":6,"totalTokenCount":20}
+		}`))
+	}))
+	defer srv.Close()
+
+	p := New(Config{
+		APIKey:       "k",
+		BaseURL:      srv.URL,
+		Client:       srv.Client(),
+		ExtraHeaders: map[string]string{"content-type": "text/plain"},
+	})
+	resp, err := p.Complete(context.Background(), &agentcore.ProviderRequest{Model: "gemini-2.5-flash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCT != "application/json" {
+		t.Fatalf("Content-Type overridden to %q", gotCT)
+	}
+	if resp.FinishReason != "length" {
+		t.Fatalf("FinishReason = %q, want length", resp.FinishReason)
+	}
+	if resp.Usage.CompletionTokens != 10 || resp.Usage.TotalTokens != 20 {
+		t.Fatalf("usage = %+v (expected thoughtsTokenCount included)", resp.Usage)
+	}
+	if len(resp.ToolCalls) != 2 || resp.ToolCalls[0].ID == resp.ToolCalls[1].ID {
+		t.Fatalf("expected unique fallback call IDs, got %+v", resp.ToolCalls)
+	}
+	if resp.Blocks[0].Kind != agentcore.BlockKindThinking || resp.Blocks[0].Signature != "sig_empty" {
+		t.Fatalf("expected empty-text thought signature preserved, got %+v", resp.Blocks[0])
+	}
+
+	// Stream: unique IDs, empty-text thought signature, finishReason=tool_calls on STOP, and mid-stream error.
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(strings.Join([]string{
+			`data: {"candidates":[{"content":{"parts":[{"text":"","thought":true,"thoughtSignature":"s1"},{"functionCall":{"name":"dup","args":{}}},{"functionCall":{"name":"dup","args":{}}}]},"finishReason":"STOP"}]}`,
+			``,
+			`data: {"error":{"code":500,"status":"INTERNAL","message":"stream broke"}}`,
+			``,
+		}, "\n")))
+	}))
+	defer streamSrv.Close()
+
+	ps := New(Config{APIKey: "k", BaseURL: streamSrv.URL, Client: streamSrv.Client()})
+	ch, err := ps.Stream(context.Background(), &agentcore.ProviderRequest{Model: "gemini-2.5-flash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	var finishReason string
+	var gotErr error
+	var sawSig bool
+	for sd := range ch {
+		if sd.Err != nil {
+			gotErr = sd.Err
+		}
+		for _, tc := range sd.ToolCalls {
+			ids = append(ids, tc.ID)
+		}
+		for _, b := range sd.Blocks {
+			if b.Kind == agentcore.BlockKindThinking && b.Signature == "s1" {
+				sawSig = true
+			}
+		}
+		if sd.FinishReason != "" {
+			finishReason = sd.FinishReason
+		}
+	}
+	if !sawSig {
+		t.Fatal("missing empty-text thought signature in stream")
+	}
+	if len(ids) != 2 || ids[0] == "" || ids[0] == ids[1] {
+		t.Fatalf("expected unique stream fallback IDs, got %v", ids)
+	}
+	if finishReason != "tool_calls" {
+		t.Fatalf("finishReason = %q, want tool_calls", finishReason)
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "stream broke") {
+		t.Fatalf("gotErr = %v", gotErr)
+	}
+}

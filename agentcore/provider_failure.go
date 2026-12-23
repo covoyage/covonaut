@@ -49,7 +49,15 @@ func NewHTTPProviderFailure(label string, status int, body []byte, headers http.
 	if label != "" {
 		prefix = label + " "
 	}
-	failure := &ProviderFailure{cause: fmt.Errorf("%sapi error (status %d): %s", prefix, status, message),
+	detail := message
+	if code != "" {
+		if detail != "" {
+			detail = fmt.Sprintf("[%s] %s", code, detail)
+		} else {
+			detail = code
+		}
+	}
+	failure := &ProviderFailure{cause: fmt.Errorf("%sapi error (status %d): %s", prefix, status, detail),
 		status: status, code: code, kind: kind, message: message, retryAfter: providerRetryAfter(headers, time.Now())}
 	classifyProviderFailure(failure)
 	return failure
@@ -64,9 +72,6 @@ func NormalizeProviderFailure(err error, status int) error {
 		return err
 	}
 	failure := &ProviderFailure{cause: err, status: status, message: err.Error()}
-	if known != nil {
-		failure.code, failure.kind, failure.message, failure.retryAfter = known.code, known.kind, known.message, known.retryAfter
-	}
 	if failure.status == 0 {
 		if match := providerStatusPattern.FindStringSubmatch(err.Error()); len(match) == 2 {
 			failure.status, _ = strconv.Atoi(match[1])
@@ -79,6 +84,8 @@ func NormalizeProviderFailure(err error, status int) error {
 			if message != "" {
 				failure.message = message
 			}
+		} else if message != "" {
+			failure.message = message
 		}
 	}
 	classifyProviderFailure(failure)
@@ -92,8 +99,11 @@ func providerBodySignals(body []byte) (string, string, string) {
 	if err := decoder.Decode(&value); err != nil {
 		return "", "", ""
 	}
-	if nested, ok := value["error"].(map[string]any); ok {
-		value = nested
+	switch errField := value["error"].(type) {
+	case map[string]any:
+		value = errField
+	case string:
+		return "", "", errField
 	}
 	text := func(key string) string {
 		switch item := value[key].(type) {
@@ -129,8 +139,9 @@ func classifyProviderFailure(failure *ProviderFailure) {
 		code == "balance_depleted" || code == "freeusagelimiterror" || code == "subscriptionusagelimiterror"
 	// Structured subtype wins over the generic HTTP status. Ambiguous
 	// "resource_exhausted" remains transient, not a billing conclusion.
-	if quota || billingCode || failure.status == 402 ||
-		(failure.code == "" && failure.kind == "" && providerBillingPattern.MatchString(message)) {
+	// providerBillingPattern intentionally matches Anthropic's HTTP 400
+	// "credit balance is too low" even when type is "invalid_request_error".
+	if quota || billingCode || failure.status == 402 || providerBillingPattern.MatchString(message) {
 		failure.reason = "billing"
 		return
 	}
@@ -149,11 +160,14 @@ func classifyProviderFailure(failure *ProviderFailure) {
 		failure.reason, failure.retryable = "rate_limit", true
 		return
 	}
-	if failure.status == 501 || failure.status == 505 || failure.status == 404 {
+	if failure.status == 501 || failure.status == 505 {
 		return
 	}
 	if failure.status >= 500 && failure.status < 600 {
 		failure.reason, failure.retryable = "server_error", true
+		return
+	}
+	if failure.status != 0 && failure.status != 408 && failure.status != 409 && failure.status != 425 && failure.status != 429 && failure.status < 500 {
 		return
 	}
 	for _, pattern := range retryablePatterns {

@@ -67,6 +67,12 @@ func TestReplace(t *testing.T) {
 	if ok || result != "hello" {
 		t.Errorf("Replace no-match: got %q, %v", result, ok)
 	}
+
+	// trailing whitespace before newline must not shift replacement offset
+	result, ok = Replace("foo   \nbar", "bar", "baz")
+	if !ok || result != "foo   \nbaz" {
+		t.Errorf("Replace trailing whitespace: got %q, %v, want %q", result, ok, "foo   \nbaz")
+	}
 }
 
 func TestLevenshteinDistance(t *testing.T) {

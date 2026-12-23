@@ -203,7 +203,7 @@ func (l DisplayLimits) withDefaults() DisplayLimits {
 var ghostGeneration atomic.Int64
 
 type chatModel struct {
-		Interrupted bool
+	Interrupted    bool
 	StreamID       string
 	AttemptID      string
 	ActiveTools    map[string]time.Time
@@ -212,8 +212,8 @@ type chatModel struct {
 }
 
 type ChatApp struct {
-		activityMu sync.Mutex
-	cfg ChatAppConfig
+	activityMu sync.Mutex
+	cfg        ChatAppConfig
 
 	host      AppHost
 	history   *ChatHistory
@@ -284,7 +284,7 @@ func newChatApp(cfg ChatAppConfig) *ChatApp {
 	editor := component.NewEditor(km)
 	editor.SetMinRows(cfg.EditorMinRows)
 	editor.SetMaxRows(cfg.EditorMaxRows)
-	editor.SetPrompt(cfg.EditorPrompt, strings.Repeat(" ", len(cfg.EditorPrompt)))
+	editor.SetPrompt(cfg.EditorPrompt, strings.Repeat(" ", int(core.VisibleWidth(cfg.EditorPrompt))))
 	editor.SetFocusIndicator("")
 	idlePlaceholder := cfg.EditorPlaceholder
 	if idlePlaceholder == "" {
@@ -962,9 +962,10 @@ func (a *ChatApp) onToolEnd(e ChatEvent) {
 				}
 			}
 			if diffText != "" {
-				parts = append(parts, "```diff")
+				fence := markdownFenceFor(diffText)
+				parts = append(parts, fence+"diff")
 				parts = append(parts, diffText)
-				parts = append(parts, "```")
+				parts = append(parts, fence)
 			}
 			if len(parts) > 0 {
 				a.history.Append(ChatMessage{
@@ -1040,6 +1041,28 @@ func extractToolDiff(toolName, resultJSON string) (path, diff string, added, rem
 	return path, diff, added, removed, content
 }
 
+// markdownFenceFor returns a backtick fence longer than any backtick run in
+// body so untrusted content cannot close the code block early.
+func markdownFenceFor(body string) string {
+	maxRun := 0
+	cur := 0
+	for _, r := range body {
+		if r == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	n := maxRun + 1
+	if n < 3 {
+		n = 3
+	}
+	return strings.Repeat("`", n)
+}
+
 // fencedContentPreview renders the first lines of written content. When the
 // file's language is known it emits a language-fenced block so the markdown
 // renderer highlights it; otherwise it falls back to the plain preview.
@@ -1068,14 +1091,16 @@ func fencedContentPreview(filePath, content string) string {
 		}
 		return b.String()
 	}
-	var b strings.Builder
-	b.WriteString("```" + lang + "\n")
-	b.WriteString(strings.Join(body, "\n"))
-	b.WriteString("\n```")
+	previewContent := strings.Join(body, "\n")
+	fence := markdownFenceFor(previewContent)
+	var out strings.Builder
+	out.WriteString(fence + lang + "\n")
+	out.WriteString(previewContent)
+	out.WriteString("\n" + fence)
 	if trailer != "" {
-		b.WriteString("\n  " + trailer)
+		out.WriteString("\n  " + trailer)
 	}
-	return b.String()
+	return out.String()
 }
 
 func (a *ChatApp) onHandoffStart(e ChatEvent) {

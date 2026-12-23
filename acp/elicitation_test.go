@@ -221,4 +221,3 @@ func TestFormElicitationAllowsClosedCredentialWordedChoicesOnly(t *testing.T) {
 		t.Fatal("mixed free-text form with credential wording must be rejected")
 	}
 }
-

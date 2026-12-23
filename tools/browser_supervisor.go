@@ -2,12 +2,15 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	cdptypes "github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
@@ -38,13 +41,16 @@ type CDPSupervisor struct {
 	mu            sync.RWMutex
 	ctx           context.Context
 	cancel        context.CancelFunc
+	browserCtx    context.Context
 	cdpURL        string
 	taskID        string
 	dialogPolicy  DialogPolicy
 	dialogTimeout time.Duration
 
 	pendingDialogs map[string]*DialogInfo
+	dialogOrder    []string
 	frameTree      []*FrameInfo
+	frameTruncated bool
 	maxFrames      int
 	maxDepth       int
 
@@ -96,19 +102,27 @@ func (s *CDPSupervisor) Start(ctx context.Context) error {
 
 func (s *CDPSupervisor) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.cancel != nil {
-		s.cancel()
-	}
+	cancel := s.cancel
 	s.ctx = nil
 	s.cancel = nil
+	s.browserCtx = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (s *CDPSupervisor) runSupervisor() {
 	for {
+		s.mu.RLock()
+		ctx := s.ctx
+		s.mu.RUnlock()
+		if ctx == nil {
+			return
+		}
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -116,9 +130,11 @@ func (s *CDPSupervisor) runSupervisor() {
 		if err := s.connectAndListen(); err != nil {
 			s.mu.RLock()
 			count := s.reconnectCount
+			backoff := s.reconnectBackoff
+			ctx = s.ctx
 			s.mu.RUnlock()
 
-			if count >= s.maxReconnects {
+			if ctx == nil || count >= s.maxReconnects {
 				return
 			}
 
@@ -126,10 +142,12 @@ func (s *CDPSupervisor) runSupervisor() {
 			s.reconnectCount++
 			s.mu.Unlock()
 
+			timer := time.NewTimer(backoff)
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(s.reconnectBackoff):
+			case <-timer.C:
 				s.mu.Lock()
 				s.reconnectBackoff *= 2
 				if s.reconnectBackoff > 30*time.Second {
@@ -171,9 +189,17 @@ func (s *CDPSupervisor) connectAndListen() error {
 	}
 
 	s.mu.Lock()
+	s.browserCtx = browserCtx
 	s.reconnectCount = 0
 	s.reconnectBackoff = 2 * time.Second
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.browserCtx == browserCtx {
+			s.browserCtx = nil
+		}
+		s.mu.Unlock()
+	}()
 
 	go s.listenForDialogs(browserCtx)
 	go s.trackFrameTree(browserCtx)
@@ -197,22 +223,27 @@ func (s *CDPSupervisor) listenForDialogs(ctx context.Context) {
 				Message: e.Message,
 				Default: e.DefaultPrompt,
 			}
+			s.dialogOrder = append(s.dialogOrder, dialogID)
 			s.mu.Unlock()
 
 			s.notifyListeners(CDPEvent{Type: "dialog_open", Data: e})
 
 			switch s.dialogPolicy {
 			case DialogAutoDismiss:
-				s.HandleDialog(dialogID, false, "")
+				_ = s.HandleDialog(dialogID, false, "")
 			case DialogAutoAccept:
-				s.HandleDialog(dialogID, true, "")
+				_ = s.HandleDialog(dialogID, true, "")
 			}
 
 		case *page.EventJavascriptDialogClosed:
 			s.mu.Lock()
-			for id := range s.pendingDialogs {
-				delete(s.pendingDialogs, id)
-				break
+			for len(s.dialogOrder) > 0 {
+				oldest := s.dialogOrder[0]
+				s.dialogOrder = s.dialogOrder[1:]
+				if _, exists := s.pendingDialogs[oldest]; exists {
+					delete(s.pendingDialogs, oldest)
+					break
+				}
 			}
 			s.mu.Unlock()
 
@@ -224,14 +255,8 @@ func (s *CDPSupervisor) listenForDialogs(ctx context.Context) {
 func (s *CDPSupervisor) trackFrameTree(ctx context.Context) {
 	chromedp.ListenTarget(ctx, func(ev any) {
 		switch ev.(type) {
-		case *target.EventAttachedToTarget:
-			s.mu.Lock()
-			s.updateFrameTree(ctx)
-			s.mu.Unlock()
-		case *target.EventDetachedFromTarget:
-			s.mu.Lock()
-			s.updateFrameTree(ctx)
-			s.mu.Unlock()
+		case *target.EventAttachedToTarget, *target.EventDetachedFromTarget:
+			go s.updateFrameTree(ctx)
 		}
 	})
 }
@@ -246,16 +271,36 @@ func (s *CDPSupervisor) updateFrameTree(ctx context.Context) {
 		return
 	}
 
-	s.frameTree = convertFrameTree(tree, 0, s.maxDepth)
-	if len(s.frameTree) > s.maxFrames {
-		s.frameTree = s.frameTree[:s.maxFrames]
-	}
+	s.mu.RLock()
+	maxDepth := s.maxDepth
+	maxFrames := s.maxFrames
+	s.mu.RUnlock()
+
+	count := 0
+	truncated := false
+	frames := convertFrameTreeLimited(tree, 0, maxDepth, maxFrames, &count, &truncated)
+
+	s.mu.Lock()
+	s.frameTree = frames
+	s.frameTruncated = truncated
+	s.mu.Unlock()
 }
 
 func convertFrameTree(tree *page.FrameTree, depth int, maxDepth int) []*FrameInfo {
+	count := 0
+	truncated := false
+	return convertFrameTreeLimited(tree, depth, maxDepth, 1<<30, &count, &truncated)
+}
+
+func convertFrameTreeLimited(tree *page.FrameTree, depth int, maxDepth int, maxFrames int, count *int, truncated *bool) []*FrameInfo {
 	if tree == nil || depth > maxDepth {
 		return nil
 	}
+	if *count >= maxFrames {
+		*truncated = true
+		return nil
+	}
+	*count++
 
 	frame := &FrameInfo{
 		ID:   tree.Frame.ID.String(),
@@ -265,7 +310,11 @@ func convertFrameTree(tree *page.FrameTree, depth int, maxDepth int) []*FrameInf
 
 	var children []*FrameInfo
 	for _, child := range tree.ChildFrames {
-		children = append(children, convertFrameTree(child, depth+1, maxDepth)...)
+		if *count >= maxFrames {
+			*truncated = true
+			break
+		}
+		children = append(children, convertFrameTreeLimited(child, depth+1, maxDepth, maxFrames, count, truncated)...)
 	}
 	if len(children) > 0 {
 		frame.Children = children
@@ -287,32 +336,78 @@ func (s *CDPSupervisor) GetPendingDialogs() map[string]*DialogInfo {
 
 func (s *CDPSupervisor) HandleDialog(dialogID string, accept bool, promptText string) error {
 	s.mu.RLock()
-	ctx := s.ctx
+	ctx := s.browserCtx
 	s.mu.RUnlock()
 
 	if ctx == nil {
 		return fmt.Errorf("supervisor not connected")
 	}
 
-	return chromedp.Run(ctx,
+	if err := chromedp.Run(ctx,
 		page.HandleJavaScriptDialog(accept).WithPromptText(promptText),
-	)
+	); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.pendingDialogs, dialogID)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *CDPSupervisor) EvaluateJS(expression string, targetFrameID string) (string, error) {
 	s.mu.RLock()
-	ctx := s.ctx
+	ctx := s.browserCtx
 	s.mu.RUnlock()
 
 	if ctx == nil {
 		return "", fmt.Errorf("supervisor not connected")
 	}
 
-	result, err := evaluatePageJS(ctx, expression, true)
-	if err != nil {
-		return "", fmt.Errorf("JS evaluation failed: %w", err)
+	if targetFrameID == "" {
+		result, err := evaluatePageJS(ctx, expression, true)
+		if err != nil {
+			return "", fmt.Errorf("JS evaluation failed: %w", err)
+		}
+		return result, nil
 	}
-	return result, nil
+
+	var evalRes *runtime.RemoteObject
+	var exc *runtime.ExceptionDetails
+	err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		execCtxID, err := page.CreateIsolatedWorld(cdptypes.FrameID(targetFrameID)).Do(ctx)
+		if err != nil {
+			return err
+		}
+		evalRes, exc, err = runtime.Evaluate(expression).
+			WithContextID(execCtxID).
+			WithReturnByValue(true).
+			WithAwaitPromise(true).
+			Do(ctx)
+		return err
+	}))
+	if err != nil {
+		return "", fmt.Errorf("JS evaluation failed in frame %s: %w", targetFrameID, err)
+	}
+	if exc != nil {
+		return "", fmt.Errorf("JS exception in frame %s: %s", targetFrameID, exc.Error())
+	}
+	if evalRes == nil {
+		return "undefined", nil
+	}
+	if evalRes.Type == runtime.TypeUndefined {
+		return "undefined", nil
+	}
+	if evalRes.Value != nil {
+		var val any
+		if json.Unmarshal(evalRes.Value, &val) == nil {
+			return formatJSEvalResult(val, nil)
+		}
+		return string(evalRes.Value), nil
+	}
+	if evalRes.Description != "" {
+		return evalRes.Description, nil
+	}
+	return "undefined", nil
 }
 
 func (s *CDPSupervisor) GetFrameTree() []*FrameInfo {
@@ -327,7 +422,7 @@ func (s *CDPSupervisor) GetFrameTree() []*FrameInfo {
 func (s *CDPSupervisor) IsTruncated() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.frameTree) >= s.maxFrames
+	return s.frameTruncated
 }
 
 func (s *CDPSupervisor) AddListener(listener CDPEventListener) {
@@ -349,7 +444,7 @@ func (s *CDPSupervisor) notifyListeners(event CDPEvent) {
 
 func (s *CDPSupervisor) InjectDialogBridge() error {
 	s.mu.RLock()
-	ctx := s.ctx
+	ctx := s.browserCtx
 	s.mu.RUnlock()
 
 	if ctx == nil {

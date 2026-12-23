@@ -3,14 +3,18 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"math/rand"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -53,31 +57,28 @@ type WebFetchOperations interface {
 	Fetch(url string) (string, error)
 }
 
+var webFetchPolicy = util.Policy{
+	AllowHTTP:    true,
+	MaxRedirects: 5,
+	ErrorPrefix:  "web_fetch",
+}
+
+var errWebFetchBlocked = errors.New("web_fetch request blocked by SSRF policy")
+
 // DefaultWebFetchOperations uses a browser-like HTTP client.
 type DefaultWebFetchOperations struct {
+	mu         sync.Mutex
 	Client     *http.Client
 	UserAgent  string
 	MaxRetries int
 	RetryDelay time.Duration
 }
 
-func (d *DefaultWebFetchOperations) defaults() {
+func (d *DefaultWebFetchOperations) defaults() (client *http.Client, ua string, maxRetries int, retryDelay time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.Client == nil {
-		d.Client = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout: 10 * time.Second,
-					Control: safeDialControl,
-				}).DialContext,
-			},
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return fmt.Errorf("too many redirects")
-				}
-				return nil
-			},
-		}
+		d.Client = webFetchPolicy.NewHTTPClient(30 * time.Second)
 	}
 	if d.UserAgent == "" {
 		d.UserAgent = defaultUserAgents[rand.Intn(len(defaultUserAgents))]
@@ -88,64 +89,73 @@ func (d *DefaultWebFetchOperations) defaults() {
 	if d.RetryDelay <= 0 {
 		d.RetryDelay = 2 * time.Second
 	}
+	return d.Client, d.UserAgent, d.MaxRetries, d.RetryDelay
 }
 
-// isDisallowedIP reports whether ip must never be dialed by the web fetch
-// tool: loopback, link-local (this also covers cloud metadata endpoints such
-// as 169.254.169.254), private, unspecified, and multicast addresses.
+// isDisallowedIP reports whether ip must never be dialed by the web fetch tool.
 func isDisallowedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() ||
-		ip.IsMulticast() ||
-		ip.IsPrivate()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return !util.IsPublicIP(addr)
 }
 
 // safeDialControl is invoked by net.Dialer right before connecting to the
-// fully-resolved address (i.e. after DNS resolution), so it also protects
-// against DNS-rebinding and blocks SSRF via HTTP redirects since the same
-// Transport/Dialer is reused for redirected requests.
+// fully-resolved address, enforcing util.IsPublicIP against DNS rebinding.
 func safeDialControl(network, address string, _ syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
-		return fmt.Errorf("BLOCKED: refusing to dial %q: %w", address, err)
+		return fmt.Errorf("%w: refusing to dial %q: %v", errWebFetchBlocked, address, err)
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return fmt.Errorf("BLOCKED: refusing to dial non-IP address %q", address)
+	addr, ok := util.ParseIPOrLegacy(host)
+	if !ok {
+		return fmt.Errorf("%w: refusing to dial non-IP address %q", errWebFetchBlocked, address)
 	}
-	if isDisallowedIP(ip) {
-		return fmt.Errorf("BLOCKED: refusing to dial internal/private address %s", ip)
+	if !util.IsPublicIP(addr) {
+		return fmt.Errorf("%w: refusing to dial non-public address %s", errWebFetchBlocked, addr)
 	}
 	return nil
 }
 
 // validateFetchURL restricts web_fetch to public http/https URLs, rejecting
-// other schemes (file://, ftp://, gopher://, etc.) up front.
+// unsupported schemes, userinfo, local/metadata hostnames, and non-public IPs.
 func validateFetchURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("unsupported URL scheme %q: only http and https are allowed", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return fmt.Errorf("URL must include a host")
+	if err := webFetchPolicy.CheckURL(u); err != nil {
+		return fmt.Errorf("%w: %v", errWebFetchBlocked, err)
 	}
 	return nil
 }
 
-func (d *DefaultWebFetchOperations) newRequest(url string) (*http.Request, error) {
-	req, err := http.NewRequest("GET", url, nil)
+func isNonRetryableFetchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errWebFetchBlocked) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "web_fetch:") &&
+		(strings.Contains(msg, "forbidden") ||
+			strings.Contains(msg, "HTTPS is required") ||
+			strings.Contains(msg, "invalid URL authority") ||
+			strings.Contains(msg, "redirect limit exceeded") ||
+			strings.Contains(msg, "not allowed"))
+}
+
+func (d *DefaultWebFetchOperations) newRequest(ctx context.Context, rawURL, userAgent string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", d.UserAgent)
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7")
 	// Note: DO NOT set Accept-Encoding manually.
@@ -164,35 +174,66 @@ func (d *DefaultWebFetchOperations) newRequest(url string) (*http.Request, error
 	return req, nil
 }
 
-func (d *DefaultWebFetchOperations) Fetch(url string) (string, error) {
-	d.defaults()
+func (d *DefaultWebFetchOperations) Fetch(rawURL string) (string, error) {
+	return d.FetchContext(context.Background(), rawURL)
+}
 
-	if err := validateFetchURL(url); err != nil {
+func (d *DefaultWebFetchOperations) FetchContext(ctx context.Context, rawURL string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, userAgent, maxRetries, retryDelay := d.defaults()
+
+	if err := validateFetchURL(rawURL); err != nil {
 		return "", err
 	}
 
 	var lastErr error
-	for attempt := 0; attempt <= d.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			time.Sleep(d.RetryDelay * time.Duration(attempt))
+			timer := time.NewTimer(retryDelay * time.Duration(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
 		}
 
-		req, err := d.newRequest(url)
+		req, err := d.newRequest(ctx, rawURL, userAgent)
 		if err != nil {
 			return "", fmt.Errorf("create request: %w", err)
 		}
 
-		resp, err := d.Client.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
+			if isNonRetryableFetchError(err) {
+				return "", err
+			}
 			lastErr = err
 			continue
 		}
 
 		// Detect and decode charset (GB2312/GBK/GB18030 → UTF-8 for Chinese .gov.cn sites)
-		bodyReader, _ := charset.NewReader(resp.Body, resp.Header.Get("Content-Type"))
-		body, readErr := io.ReadAll(io.LimitReader(bodyReader, 10*1024*1024))
+		limitedBody := io.LimitReader(resp.Body, 10*1024*1024)
+		bodyReader, charsetErr := charset.NewReader(limitedBody, resp.Header.Get("Content-Type"))
+		var body []byte
+		var readErr error
+		if charsetErr != nil {
+			if errors.Is(charsetErr, io.EOF) {
+				body = nil
+				readErr = nil
+			} else {
+				readErr = charsetErr
+			}
+		} else if bodyReader != nil {
+			body, readErr = io.ReadAll(io.LimitReader(bodyReader, 10*1024*1024))
+		}
 		resp.Body.Close()
 		if readErr != nil {
+			if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+				return "", readErr
+			}
 			lastErr = readErr
 			continue
 		}
@@ -200,7 +241,7 @@ func (d *DefaultWebFetchOperations) Fetch(url string) (string, error) {
 		bodyStr := string(body)
 
 		// Fallback: if body contains invalid UTF-8, try to detect charset from HTML meta tags
-		if !utf8.Valid(body) {
+		if len(body) > 0 && !utf8.Valid(body) {
 			if decoded := tryDecodeNonUTF8(body); decoded != "" {
 				bodyStr = decoded
 			}
@@ -229,7 +270,7 @@ func (d *DefaultWebFetchOperations) Fetch(url string) (string, error) {
 		return bodyStr, nil
 	}
 
-	return "", fmt.Errorf("fetch failed after %d retries: %w", d.MaxRetries, lastErr)
+	return "", fmt.Errorf("fetch failed after %d retries: %w", maxRetries, lastErr)
 }
 
 var metaCharsetRE = regexp.MustCompile(`(?i)<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)`)
@@ -346,7 +387,17 @@ func NewWebFetchTool(cfg *WebFetchToolConfig) *agentcore.Tool {
 				return resultErrf("invalid URL: must start with http:// or https://")
 			}
 
-			body, err := cfg.Operations.Fetch(input.URL)
+			var (
+				body string
+				err  error
+			)
+			if ctxOps, ok := cfg.Operations.(interface {
+				FetchContext(ctx context.Context, url string) (string, error)
+			}); ok {
+				body, err = ctxOps.FetchContext(ctx, input.URL)
+			} else {
+				body, err = cfg.Operations.Fetch(input.URL)
+			}
 			if err != nil {
 				return resultErrf("fetch failed: %w", err)
 			}

@@ -349,6 +349,151 @@ func TestAgentStore_ThreadConfigPersistsAcrossRewrite(t *testing.T) {
 	}
 }
 
+func TestAgentStore_InterruptReasonAndVersionPersist(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewAgentStore(fs, "/project")
+
+	snap := agentcore.StateSnapshot{
+		Version: agentcore.CurrentStateSnapshotVersion,
+		Status:  agentcore.StatusInterrupted,
+		Turn:    3,
+		InterruptReason: &agentcore.InterruptReason{
+			ToolCallID: "tc_1",
+			ToolName:   "approve",
+			Reason:     "needs approval",
+			Data:       map[string]any{"level": "high"},
+		},
+	}
+	if err := store.Save(ctx, "thread-int", snap); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.Load(ctx, "thread-int")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != agentcore.CurrentStateSnapshotVersion {
+		t.Fatalf("version = %d, want %d", got.Version, agentcore.CurrentStateSnapshotVersion)
+	}
+	if got.InterruptReason == nil || got.InterruptReason.ToolCallID != "tc_1" || got.InterruptReason.Reason != "needs approval" {
+		t.Fatalf("interrupt reason = %#v", got.InterruptReason)
+	}
+}
+
+func TestAgentStore_SetThreadThinkingMergesConfig(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewAgentStore(fs, "/project")
+
+	if _, err := store.SetThreadConfig(ctx, "thread-merge", &agentcore.CallConfig{
+		Model:          "custom-model",
+		Skills:         []string{"planner"},
+		ResponseFormat: agentcore.NewJSONObjectResponseFormat(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetThreadThinking(ctx, "thread-merge", &agentcore.ThinkingConfig{
+		Effort: agentcore.ThinkingEffortHigh,
+		Budget: 2048,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, ok, err := store.GetThreadConfig(ctx, "thread-merge")
+	if err != nil || !ok || cfg == nil {
+		t.Fatalf("GetThreadConfig = %#v ok=%v err=%v", cfg, ok, err)
+	}
+	if cfg.Model != "custom-model" || len(cfg.Skills) != 1 || cfg.Skills[0] != "planner" || cfg.ResponseFormat == nil {
+		t.Fatalf("SetThreadThinking wiped existing config fields: %#v", cfg)
+	}
+	if cfg.Thinking == nil || cfg.Thinking.Effort != agentcore.ThinkingEffortHigh || cfg.Thinking.Budget != 2048 {
+		t.Fatalf("thinking not merged: %#v", cfg.Thinking)
+	}
+
+	// Clearing thinking preserves other config fields.
+	if _, err := store.SetThreadThinking(ctx, "thread-merge", nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg, ok, err = store.GetThreadConfig(ctx, "thread-merge")
+	if err != nil || !ok || cfg == nil || cfg.Model != "custom-model" || cfg.Thinking != nil {
+		t.Fatalf("after clearing thinking: cfg=%#v ok=%v err=%v", cfg, ok, err)
+	}
+}
+
+func TestAgentStore_RewritePersistsUserOnlyMessages(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewAgentStore(fs, "/project")
+
+	if err := store.Save(ctx, "thread-user", agentcore.StateSnapshot{
+		Status:   agentcore.StatusIdle,
+		Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "first"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(ctx, "thread-user", agentcore.StateSnapshot{
+		Status:   agentcore.StatusIdle,
+		Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "replaced"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load(ctx, "thread-user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 || got.Messages[0].Content != "replaced" {
+		t.Fatalf("messages = %#v, want [replaced]", got.Messages)
+	}
+}
+
+func TestManager_CreateBranchedSessionRelinksSkippedLabels(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := fs.Create(ctx, CreateOptions{ID: "src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AppendMessage(ctx, agentcore.Message{Role: agentcore.RoleUser, Content: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	firstID := mgr.LeafID()
+	if err := mgr.SetLabel(ctx, firstID, "checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AppendMessage(ctx, agentcore.Message{Role: agentcore.RoleAssistant, Content: "a1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	branchID, err := mgr.CreateBranchedSession(ctx, fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := fs.Open(ctx, branchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := branch.MessagesOnPath()
+	if len(msgs) != 2 || msgs[0].Content != "u1" || msgs[1].Content != "a1" {
+		t.Fatalf("branched messages = %#v", msgs)
+	}
+	if got := branch.GetLabel(firstID); got != "checkpoint" {
+		t.Fatalf("label = %q, want checkpoint", got)
+	}
+}
+
 func assertSnapshotEqual(t *testing.T, got, want agentcore.StateSnapshot) {
 	t.Helper()
 	if got.Status != want.Status {

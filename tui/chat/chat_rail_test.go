@@ -295,7 +295,7 @@ func TestRailEaseLen(t *testing.T) {
 
 // railAdvanceFrame 确定性帧推进：把 lastAnim 注入为一个整帧之前，
 // 让缓动步长固定为 railAnimInterval，不受测试循环调用的墙钟间隔影响
-//（railEaseLen 以真实 dt 步进，调用过快时每帧几乎不推进）。
+// （railEaseLen 以真实 dt 步进，调用过快时每帧几乎不推进）。
 func railAdvanceFrame(h *ChatHistory) {
 	h.mu.Lock()
 	h.rail.lastAnim = time.Now().Add(-railAnimInterval)
@@ -543,7 +543,7 @@ func TestRailPopupHoverSticky(t *testing.T) {
 	}
 
 	// 移到浮层中心：浮层必须保持展开。
-	h.Update(core.MouseMsg{Action: core.MouseMotion, Row: int64(top+popH/2), Col: left + boxW/2})
+	h.Update(core.MouseMsg{Action: core.MouseMotion, Row: int64(top + popH/2), Col: left + boxW/2})
 	out := railDriveFrames(h, 5)
 	stillVisible := false
 	for _, ln := range out {

@@ -142,3 +142,39 @@ func TestParallelEmpty(t *testing.T) {
 		t.Errorf("empty parallel: got %q, want empty", result)
 	}
 }
+
+func TestParallelCancelsSiblingOnError(t *testing.T) {
+	cancelled := make(chan struct{})
+	p := &Parallel{
+		Steps: []Step{
+			NewFuncStep(func(ctx context.Context, _ string) (string, error) {
+				<-ctx.Done()
+				close(cancelled)
+				return "", ctx.Err()
+			}),
+			NewFuncStep(func(_ context.Context, _ string) (string, error) {
+				return "", errors.New("boom")
+			}),
+		},
+	}
+	if _, err := p.Run(context.Background(), "in"); err == nil {
+		t.Fatal("expected error")
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("expected sibling context to be cancelled on first error")
+	}
+}
+
+func TestWorkflowRejectsNilStepAndRoute(t *testing.T) {
+	if _, err := (&Pipeline{Steps: []Step{nil}}).Run(context.Background(), "x"); err == nil {
+		t.Fatal("expected nil step error in Pipeline")
+	}
+	if _, err := (&Parallel{Steps: []Step{nil}}).Run(context.Background(), "x"); err == nil {
+		t.Fatal("expected nil step error in Parallel")
+	}
+	if _, err := (&Router{Steps: map[string]Step{"a": NewFuncStep(func(context.Context, string) (string, error) { return "ok", nil })}}).Run(context.Background(), "x"); err == nil {
+		t.Fatal("expected nil route error in Router")
+	}
+}

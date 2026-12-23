@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	core "github.com/covoyage/covonaut/tui/core"
 	component "github.com/covoyage/covonaut/tui/component"
+	core "github.com/covoyage/covonaut/tui/core"
 )
 
 // TestChipCopyButton 验证 turn footer chip 的复制流程：渲染（竖线分隔）、

@@ -23,10 +23,37 @@ type BashOperations interface {
 type DefaultBashOperations struct{}
 
 func (d DefaultBashOperations) Exec(command string, cwd string, env map[string]string, timeoutSecs *int, onData func(data []byte)) (int, error) {
-	if err := maybeTrashShellCommand(command, cwd); err == nil {
+	return d.ExecContext(context.Background(), command, cwd, env, timeoutSecs, onData)
+}
+
+func (d DefaultBashOperations) ExecContext(ctx context.Context, command string, cwd string, env map[string]string, timeoutSecs *int, onData func(data []byte)) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if err := maybeTrashShellCommandContext(ctx, command, cwd); err == nil {
 		return 0, nil
 	} else if err != errNotRecoverableDelete {
 		return -1, err
+	}
+
+	var onDataMu sync.Mutex
+	emitData := func(data []byte) {
+		if onData == nil {
+			return
+		}
+		onDataMu.Lock()
+		onData(data)
+		onDataMu.Unlock()
+	}
+
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if timeoutSecs != nil && *timeoutSecs > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, time.Duration(*timeoutSecs)*time.Second)
+		defer cancel()
 	}
 
 	cmd := newShellCommand(command)
@@ -52,17 +79,21 @@ func (d DefaultBashOperations) Exec(command string, cwd string, env map[string]s
 		return -1, err
 	}
 
-	// Set up timeout.
-	var timer *time.Timer
-	if timeoutSecs != nil && *timeoutSecs > 0 {
-		timer = time.AfterFunc(time.Duration(*timeoutSecs)*time.Second, func() {
-			if cmd.Process != nil {
-				if err := terminateProcessTree(cmd.Process.Pid); err != nil {
-					onData([]byte("process termination warning: " + err.Error() + "\n"))
-				}
+	// Terminate the full process tree on timeout or context cancellation and
+	// wait for the callback before cmd.Wait() reaps the PID.
+	var killMu sync.Mutex
+	procDone := false
+	killDone := make(chan struct{})
+	stopKill := context.AfterFunc(execCtx, func() {
+		defer close(killDone)
+		killMu.Lock()
+		defer killMu.Unlock()
+		if !procDone && cmd.Process != nil {
+			if err := terminateProcessTree(cmd.Process.Pid); err != nil {
+				emitData([]byte("process termination warning: " + err.Error() + "\n"))
 			}
-		})
-	}
+		}
+	})
 
 	// Stream output.
 	var wg sync.WaitGroup
@@ -71,7 +102,7 @@ func (d DefaultBashOperations) Exec(command string, cwd string, env map[string]s
 		for {
 			line, err := pipe.ReadBytes('\n')
 			if len(line) > 0 {
-				onData(line)
+				emitData(line)
 			}
 			if err != nil {
 				break
@@ -84,11 +115,18 @@ func (d DefaultBashOperations) Exec(command string, cwd string, env map[string]s
 	go readPipe(bufio.NewReader(stderr))
 	wg.Wait()
 
-	if timer != nil {
-		timer.Stop()
+	if !stopKill() {
+		<-killDone
+	} else {
+		killMu.Lock()
+		procDone = true
+		killMu.Unlock()
 	}
 
 	err = cmd.Wait()
+	if execCtx.Err() != nil {
+		return -1, execCtx.Err()
+	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode(), nil
@@ -208,14 +246,23 @@ func NewBashTool(cwd string, cfg *BashToolConfig) *agentcore.Tool {
 				return resultErrf("command not allowed: %s", err)
 			}
 
-			var chunks [][]byte
-			var totalBytes int
-			var tempFile *os.File
-			var tempFilePath string
+			var (
+				dataMu       sync.Mutex
+				chunks       [][]byte
+				totalBytes   int
+				tempFile     *os.File
+				tempFilePath string
+			)
 
 			onData := func(data []byte) {
-				totalBytes += len(data)
-				chunks = append(chunks, data)
+				cp := make([]byte, len(data))
+				copy(cp, data)
+
+				dataMu.Lock()
+				defer dataMu.Unlock()
+
+				totalBytes += len(cp)
+				chunks = append(chunks, cp)
 
 				// Start writing to temp file once output exceeds threshold.
 				if totalBytes > int(cfg.MaxBytes) && tempFile == nil {
@@ -226,9 +273,8 @@ func NewBashTool(cwd string, cfg *BashToolConfig) *agentcore.Tool {
 							tempFile.Write(c)
 						}
 					}
-				}
-				if tempFile != nil {
-					tempFile.Write(data)
+				} else if tempFile != nil {
+					tempFile.Write(cp)
 				}
 
 				// Keep rolling buffer of recent output.
@@ -243,17 +289,31 @@ func NewBashTool(cwd string, cfg *BashToolConfig) *agentcore.Tool {
 				}
 			}
 
-			exitCode, err := cfg.Operations.Exec(input.Command, cwd, nil, input.Timeout, onData)
-
-			if tempFile != nil {
-				tempFile.Close()
+			var (
+				exitCode int
+				err      error
+			)
+			if ctxOps, ok := cfg.Operations.(interface {
+				ExecContext(ctx context.Context, command, cwd string, env map[string]string, timeoutSecs *int, onData func([]byte)) (int, error)
+			}); ok {
+				exitCode, err = ctxOps.ExecContext(ctx, input.Command, cwd, nil, input.Timeout, onData)
+			} else {
+				exitCode, err = cfg.Operations.Exec(input.Command, cwd, nil, input.Timeout, onData)
 			}
 
+			dataMu.Lock()
+			if tempFile != nil {
+				tempFile.Close()
+				tempFile = nil
+			}
+			savedTempPath := tempFilePath
 			// Combine rolling buffer.
 			var fullOutput []byte
 			for _, c := range chunks {
 				fullOutput = append(fullOutput, c...)
 			}
+			dataMu.Unlock()
+
 			outputText := string(fullOutput)
 
 			outputText = stripAnsi(outputText)
@@ -273,28 +333,28 @@ func NewBashTool(cwd string, cfg *BashToolConfig) *agentcore.Tool {
 
 			if truncation.Truncated {
 				details.Truncation = &truncation
-				details.FullOutputPath = tempFilePath
+				details.FullOutputPath = savedTempPath
 				startLine := truncation.TotalLines - truncation.OutputLines + 1
 				endLine := truncation.TotalLines
 				if truncation.LastLinePartial {
 					resultText += fmt.Sprintf("\n\n[Showing last %s of line %d. Full output: %s]",
-						FormatSize(int64(truncation.OutputBytes)), endLine, tempFilePath)
+						FormatSize(int64(truncation.OutputBytes)), endLine, savedTempPath)
 				} else if truncation.TruncatedBy == "lines" {
 					resultText += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Full output: %s]",
-						startLine, endLine, truncation.TotalLines, tempFilePath)
+						startLine, endLine, truncation.TotalLines, savedTempPath)
 				} else {
 					resultText += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Full output: %s]",
-						startLine, endLine, truncation.TotalLines, FormatSize(cfg.MaxBytes), tempFilePath)
+						startLine, endLine, truncation.TotalLines, FormatSize(cfg.MaxBytes), savedTempPath)
 				}
+			}
+
+			if err != nil {
+				return resultErrf("command failed: %w", err)
 			}
 
 			if exitCode != 0 {
 				resultText += fmt.Sprintf("\n\nCommand exited with code %d", exitCode)
 				return result(resultText, details)
-			}
-
-			if err != nil {
-				return resultErrf("command failed: %w", err)
 			}
 
 			return result(resultText, details)

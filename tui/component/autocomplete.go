@@ -87,7 +87,15 @@ func (p *FilePathProvider) Complete(token string) []core.Suggestion {
 		}
 	}
 	dir, prefix := filepath.Split(token)
-	search := filepath.Join(base, dir)
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return nil
+	}
+	search := filepath.Join(absBase, dir)
+	rel, err := filepath.Rel(absBase, search)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil
+	}
 	entries, err := os.ReadDir(search)
 	if err != nil {
 		return nil
@@ -157,8 +165,11 @@ func NewAutocomplete(providers ...core.AutocompleteProvider) *Autocomplete {
 	})
 	sl.OnCancel(func() {
 		ac.Hide()
-		if ac.onDismiss != nil {
-			ac.onDismiss()
+		ac.mu.RLock()
+		fn := ac.onDismiss
+		ac.mu.RUnlock()
+		if fn != nil {
+			fn()
 		}
 	})
 	return ac

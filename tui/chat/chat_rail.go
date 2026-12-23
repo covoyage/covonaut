@@ -10,7 +10,7 @@ import (
 )
 
 // railShadowStyle 浮层投影色：与 tui/overlay.go 的暗化背景同一色阶
-//（256 色 235）。只设背景不设前景——投影是空格串。
+// （256 色 235）。只设背景不设前景——投影是空格串。
 var railShadowStyle = theme.NewStyle().WithBgParams("48;5;235")
 
 // ---------------------------------------------------------------------------
@@ -69,16 +69,16 @@ type railTick struct {
 
 // railState 保存 rail 的运行时状态。所有字段仅在持有 h.mu 时读写。
 type railState struct {
-	enabled bool
-	hover   int        // 悬停 tick 索引，-1 = 无
-	press   int        // 已按下未释放的 tick 索引，-1 = 无
-	focus   int        // 滚动同步焦点 tick 索引（视口顶部所在 prompt），-1 = 无
-	ticks   []railTick // 最近一次 Render 计算的刻度（视口行坐标）
-	animLens []float64 // 每个 tick 的当前动画长度（浮点格数）
-	lastAnim time.Time // 上次动画步进时刻
-	animScheduled bool // 已有待触发的动画帧定时器
-	popupT   float64   // 浮层滑入进度 0..1（1 = 完全展开）
-	popupFrom int      // 浮层内容来源 tick 索引（滑出动画期间仍需内容），-1 = 无
+	enabled       bool
+	hover         int        // 悬停 tick 索引，-1 = 无
+	press         int        // 已按下未释放的 tick 索引，-1 = 无
+	focus         int        // 滚动同步焦点 tick 索引（视口顶部所在 prompt），-1 = 无
+	ticks         []railTick // 最近一次 Render 计算的刻度（视口行坐标）
+	animLens      []float64  // 每个 tick 的当前动画长度（浮点格数）
+	lastAnim      time.Time  // 上次动画步进时刻
+	animScheduled bool       // 已有待触发的动画帧定时器
+	popupT        float64    // 浮层滑入进度 0..1（1 = 完全展开）
+	popupFrom     int        // 浮层内容来源 tick 索引（滑出动画期间仍需内容），-1 = 无
 
 	// 浮层几何与内容快照（最近一次实际绘制的帧），供命中测试与选区提取。
 	popupTop   int      // 浮层首行视口行号
@@ -470,7 +470,7 @@ func (h *ChatHistory) railPopupSelectedTextLocked() string {
 
 // railHighlightSelection 给浮层行中选区范围内的单元格套上选区背景色，
 // 返回高亮后的行切片。与 applySelectionHighlightLocked 同一画法
-//（ParseLine → 逐单元格替换样式 → SerializeRow）。
+// （ParseLine → 逐单元格替换样式 → SerializeRow）。
 func railHighlightSelection(lines []string, start, end popupSelPos, selBg string) []string {
 	top, bot := start, end
 	if top.row > bot.row || (top.row == bot.row && top.col > bot.col) {
@@ -808,7 +808,7 @@ func (h *ChatHistory) applyRailOverlayWith(paint, content []string, width int64,
 	// 按实际空白收缩（普通 1 格 tick 只需最右 1 列空白；悬停变长时
 	// 最多伸到内容前），绝不裁切、不覆盖任何字符。内容完全顶到右缘
 	// 的行（连续空白为 0）让位不画。
-	tickAt := make(map[int]int, len(ticks))  // row -> tick index
+	tickAt := make(map[int]int, len(ticks)) // row -> tick index
 	drawn := make(map[int]bool, len(ticks)) // row -> tick 已实际绘制
 	drawnLen := make(map[int]int, len(ticks))
 	for i, t := range ticks {

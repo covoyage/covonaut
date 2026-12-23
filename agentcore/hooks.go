@@ -3,6 +3,7 @@ package agentcore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -119,22 +120,32 @@ func TimeoutMiddleware(timeout time.Duration) Middleware {
 func RetryMiddleware(maxRetries int64, delay time.Duration) Middleware {
 	return func(next ExecuteFunc) ExecuteFunc {
 		return func(ctx context.Context, tc ToolCall) (string, error) {
+			var lastResult string
 			var lastErr error
 			for i := int64(0); i <= maxRetries; i++ {
 				result, err := next(ctx, tc)
 				if err == nil {
 					return result, nil
 				}
+				if errors.Is(err, context.Canceled) || IsInterrupt(err) || errors.Is(err, ErrStaleToolRegistration) {
+					return result, err
+				}
+				var failure FailureResultCarrier
+				if errors.As(err, &failure) {
+					lastResult = result
+				} else {
+					lastResult = ""
+				}
 				lastErr = err
 				if i < maxRetries {
 					select {
 					case <-time.After(delay):
 					case <-ctx.Done():
-						return "", ctx.Err()
+						return lastResult, ctx.Err()
 					}
 				}
 			}
-			return "", fmt.Errorf("after %d retries: %w", maxRetries, lastErr)
+			return lastResult, fmt.Errorf("after %d retries: %w", maxRetries, lastErr)
 		}
 	}
 }

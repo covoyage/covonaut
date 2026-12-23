@@ -1,12 +1,12 @@
 package a2a
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net"
 	"net/http"
@@ -39,11 +39,11 @@ type Client struct {
 type V1Client struct{ client *Client }
 
 type V1TaskStream struct {
-	body    io.ReadCloser
-	scanner *bufio.Scanner
-	closed  bool
-	mu      sync.Mutex
-	rest    bool
+	body   io.ReadCloser
+	reader *util.Reader
+	closed bool
+	mu     sync.Mutex
+	rest   bool
 }
 
 // V1 returns an A2A 1.0 client facade sharing this client's transport and auth.
@@ -93,7 +93,7 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 	c := &Client{
 		baseURL: strings.TrimSuffix(baseURL, "/"),
 		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: 0,
 			Transport: &http.Transport{
 				MaxIdleConns:        100,
 				MaxIdleConnsPerHost: 100,
@@ -105,6 +105,7 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
+			CheckRedirect: util.StripAuthOnCrossHostRedirect,
 		},
 	}
 	for _, opt := range opts {
@@ -236,9 +237,7 @@ func (c *V1Client) GetAgentCard(ctx context.Context) (*V1AgentCard, error) {
 		return nil, err
 	}
 	c.client.setAuthHeaders(request)
-	streamHTTPClient := *c.client.httpClient
-	streamHTTPClient.Timeout = 0
-	response, err := streamHTTPClient.Do(request)
+	response, err := c.client.httpClient.Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +247,7 @@ func (c *V1Client) GetAgentCard(ctx context.Context) (*V1AgentCard, error) {
 		return nil, fmt.Errorf("A2A v1 Agent Card HTTP %d: %s", response.StatusCode, body)
 	}
 	var card V1AgentCard
-	if err := json.NewDecoder(response.Body).Decode(&card); err != nil {
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&card); err != nil {
 		return nil, fmt.Errorf("decode A2A v1 Agent Card: %w", err)
 	}
 	return &card, nil
@@ -386,9 +385,7 @@ func (c *V1Client) openStream(ctx context.Context, method string, params any) (*
 		response.Body.Close()
 		return nil, fmt.Errorf("A2A v1 stream expected text/event-stream, got %q", response.Header.Get("Content-Type"))
 	}
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	return &V1TaskStream{body: response.Body, scanner: scanner}, nil
+	return &V1TaskStream{body: response.Body, reader: util.NewReader(response.Body, 0, 0)}, nil
 }
 
 func (s *V1TaskStream) Recv() (*V1StreamResponse, error) {
@@ -397,12 +394,18 @@ func (s *V1TaskStream) Recv() (*V1StreamResponse, error) {
 	if s.closed {
 		return nil, io.EOF
 	}
-	for s.scanner.Scan() {
-		line := s.scanner.Bytes()
-		if !bytes.HasPrefix(line, []byte("data:")) {
+	for {
+		ev, err := s.reader.Next()
+		if err != nil {
+			if err == io.EOF {
+				s.closed = true
+			}
+			return nil, err
+		}
+		payload := bytes.TrimSpace([]byte(ev.Data))
+		if len(payload) == 0 {
 			continue
 		}
-		payload := bytes.TrimSpace(line[len("data:"):])
 		if s.rest {
 			// REST transport: SSE data is a direct V1StreamResponse JSON.
 			var result V1StreamResponse
@@ -428,11 +431,6 @@ func (s *V1TaskStream) Recv() (*V1StreamResponse, error) {
 		}
 		return &result, nil
 	}
-	if err := s.scanner.Err(); err != nil {
-		return nil, err
-	}
-	s.closed = true
-	return nil, io.EOF
 }
 
 func (s *V1TaskStream) Close() error {
@@ -844,6 +842,7 @@ type TaskStream struct {
 	taskID   string
 	maxRetry int
 	retryNum int
+	closed   bool
 }
 
 // Recv returns the next task update event. Returns nil, false when done.
@@ -861,15 +860,37 @@ func (s *TaskStream) Err() error {
 
 // Close closes the stream.
 func (s *TaskStream) Close() error {
-	return s.body.Close()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	body := s.body
+	s.mu.Unlock()
+	if s.cancel != nil {
+		if c, ok := s.cancel.(interface{ Done() <-chan struct{} }); ok {
+			_ = c
+		}
+	}
+	if body != nil {
+		return body.Close()
+	}
+	return nil
 }
 
 func (s *TaskStream) readLoop() {
 	defer close(s.ch)
-	defer s.body.Close()
+	s.mu.Lock()
+	body := s.body
+	s.mu.Unlock()
+	defer body.Close()
 
 	for {
-		decoder := NewSSEDecoder(s.body)
+		s.mu.Lock()
+		body = s.body
+		s.mu.Unlock()
+		decoder := NewSSEDecoder(body)
 		for {
 			select {
 			case <-s.cancel.Done():
@@ -880,7 +901,7 @@ func (s *TaskStream) readLoop() {
 			ev, err := decoder.Next()
 			if err != nil {
 				if s.tryReconnect() {
-					continue
+					break
 				}
 				s.mu.Lock()
 				s.err = err
@@ -923,6 +944,10 @@ func (s *TaskStream) tryReconnect() bool {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
 	lastID := s.lastID
 	retries := s.maxRetry
 	s.mu.Unlock()
@@ -979,7 +1004,18 @@ func (s *TaskStream) tryReconnect() bool {
 		return false
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		httpResp.Body.Close()
+		return false
+	}
 	s.body = httpResp.Body
+	s.mu.Unlock()
+	// Update the read loop's body via next reconnect iteration; current loop
+	// exits because old body was closed above and will break out unless
+	// reconnect succeeded. To keep streaming on the new body, return true and
+	// have readLoop re-read s.body.
 	return true
 }
 
@@ -996,57 +1032,19 @@ type SSEEvent struct {
 
 // SSEDecoder decodes a stream of Server-Sent Events.
 type SSEDecoder struct {
-	r *bufio.Reader
+	r *util.Reader
 }
 
 // NewSSEDecoder creates an SSE decoder from a reader.
 func NewSSEDecoder(r io.Reader) *SSEDecoder {
-	return &SSEDecoder{r: bufio.NewReader(r)}
+	return &SSEDecoder{r: util.NewReader(r, 0, 0)}
 }
 
 // Next reads the next SSE event from the stream.
 func (d *SSEDecoder) Next() (*SSEEvent, error) {
-	var ev SSEEvent
-	var dataLines []string
-
-	for {
-		line, err := d.r.ReadString('\n')
-		if err != nil {
-			if err == io.EOF && len(dataLines) > 0 {
-				ev.Data = strings.Join(dataLines, "\n")
-				return &ev, nil
-			}
-			return nil, err
-		}
-
-		line = strings.TrimSuffix(line, "\n")
-		line = strings.TrimSuffix(line, "\r")
-
-		if line == "" {
-			if len(dataLines) > 0 {
-				ev.Data = strings.Join(dataLines, "\n")
-				return &ev, nil
-			}
-			continue
-		}
-
-		if strings.HasPrefix(line, "id:") {
-			ev.ID = strings.TrimPrefix(line, "id:")
-			ev.ID = strings.TrimSpace(ev.ID)
-			continue
-		}
-		if strings.HasPrefix(line, "event:") {
-			ev.Event = strings.TrimPrefix(line, "event:")
-			ev.Event = strings.TrimSpace(ev.Event)
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			data := strings.TrimPrefix(line, "data:")
-			if len(data) > 0 && data[0] == ' ' {
-				data = data[1:]
-			}
-			dataLines = append(dataLines, data)
-			continue
-		}
+	ev, err := d.r.Next()
+	if err != nil {
+		return nil, err
 	}
+	return &SSEEvent{ID: ev.ID, Event: ev.Event, Data: ev.Data}, nil
 }

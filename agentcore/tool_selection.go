@@ -160,8 +160,9 @@ func (selector *EmbeddingToolSelector) SelectTools(ctx context.Context, selectio
 }
 
 func (selector *EmbeddingToolSelector) toolVectors(ctx context.Context, tools []ToolDefinition) ([][]float64, error) {
-	selector.embedMu.Lock()
-	defer selector.embedMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	selector.cacheMu.Lock()
 	if selector.vectorByID == nil {
 		selector.vectorByID = make(map[string][]float64)
@@ -172,12 +173,10 @@ func (selector *EmbeddingToolSelector) toolVectors(ctx context.Context, tools []
 	missingIDs := make([]string, 0, len(tools))
 	missingDocs := make([]string, 0, len(tools))
 	missingSet := make(map[string]bool, len(tools))
+	selector.cacheMu.RLock()
 	for _, tool := range tools {
 		id := toolSelectionDocument(tool)
-		selector.cacheMu.RLock()
-		cached, ok := selector.vectorByID[id]
-		selector.cacheMu.RUnlock()
-		if ok {
+		if cached, ok := selector.vectorByID[id]; ok {
 			working[id] = append([]float64(nil), cached...)
 		} else if !missingSet[id] {
 			missingSet[id] = true
@@ -185,7 +184,12 @@ func (selector *EmbeddingToolSelector) toolVectors(ctx context.Context, tools []
 			missingDocs = append(missingDocs, id)
 		}
 	}
+	selector.cacheMu.RUnlock()
+
 	if len(missingDocs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		vectors, err := selector.Embed(ctx, missingDocs)
 		if err != nil {
 			return nil, err
@@ -251,8 +255,15 @@ func recentToolSelectionQuery(messages []Message, maxUserMessages int) string {
 	}
 	parts := make([]string, 0, maxUserMessages)
 	for i := len(messages) - 1; i >= 0 && len(parts) < maxUserMessages; i-- {
-		if messages[i].Role == RoleUser && messages[i].Content != "" {
-			parts = append(parts, messages[i].Content)
+		if messages[i].Role != RoleUser {
+			continue
+		}
+		text := messages[i].Content
+		if text == "" {
+			text = textBlockContent(forModelAudience(messages[i]).Blocks)
+		}
+		if text != "" {
+			parts = append(parts, text)
 		}
 	}
 	for left, right := 0, len(parts)-1; left < right; left, right = left+1, right-1 {

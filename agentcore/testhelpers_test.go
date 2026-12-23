@@ -280,8 +280,8 @@ func lastUserContent(msgs []Message) string {
 func stubAgentConfig(name string, tools []*Tool) Config {
 	return Config{
 		ModelConfig: ModelConfig{
-			Name:  name,
-			Model: "stub",
+			Name:     name,
+			Model:    "stub",
 			Provider: &echoProvider{},
 		},
 		ExecutionConfig: ExecutionConfig{

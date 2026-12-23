@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -158,6 +159,7 @@ type TUI struct {
 	prevFrame       []core.Row
 	prevWidth       int64
 	firstFrame      bool
+	firstFrameGen   uint64
 	lastFullPaint   time.Time
 	started         bool
 
@@ -333,6 +335,11 @@ func (t *TUI) Start() error {
 // longer swallowed so callers can surface terminal-restoration failures.
 func (t *TUI) Stop() error {
 	defer teeClose()
+	// Coordinate with RunSuspended so an in-flight resume cannot restart the
+	// terminal after Stop completes.
+	t.suspendMu.Lock()
+	defer t.suspendMu.Unlock()
+
 	// Always close the stdin buffer, even if Start was never called or
 	// failed. The buffer starts its flushLoop in its constructor, so it
 	// must be explicitly closed regardless of TUI started state.
@@ -416,6 +423,7 @@ func (t *TUI) RunSuspended(fn func() error) error {
 	}
 
 	t.suspended.Store(true)
+	defer t.suspended.Store(false)
 	t.outMu.Lock()
 	prevMouse := t.mouseMode
 	prevAlt := t.altScreenOn
@@ -437,11 +445,9 @@ func (t *TUI) RunSuspended(fn func() error) error {
 	runErr := fn()
 
 	if t.stopped.Load() {
-		t.suspended.Store(false)
 		return runErr
 	}
 	if startErr := t.term.Start(t.onTerminalInput, t.onTerminalResize); startErr != nil {
-		t.suspended.Store(false)
 		if runErr != nil {
 			return runErr
 		}
@@ -459,6 +465,7 @@ func (t *TUI) RunSuspended(fn func() error) error {
 	}
 	t.mu.Lock()
 	t.firstFrame = true
+	t.firstFrameGen++
 	t.prevFrame = nil
 	t.mu.Unlock()
 	t.suspended.Store(false)
@@ -509,6 +516,9 @@ func (t *TUI) Tick(d time.Duration, fn func(time.Time) core.Msg) {
 // (spinners, clock displays, polling); core.Every was removed because the
 // Cmd signature (func() Msg) cannot express repeated emission.
 func (t *TUI) Every(d time.Duration, fn func(time.Time) core.Msg) {
+	if d <= 0 || fn == nil {
+		return
+	}
 	ctx := t.Context()
 	go func() {
 		ticker := time.NewTicker(d)
@@ -967,7 +977,7 @@ func (t *TUI) SendMsg(msg core.Msg) {
 }
 
 func (t *TUI) renderFrame() {
-	if t.suspended.Load() {
+	if t.suspended.Load() || t.stopped.Load() {
 		return
 	}
 	cols, _ := t.term.Size()
@@ -981,6 +991,7 @@ func (t *TUI) renderFrame() {
 	prev := t.prevFrame
 	prevW := t.prevWidth
 	first := t.firstFrame
+	frameGen := t.firstFrameGen
 	t.mu.Unlock()
 
 	// Bounded staleness: no matter how careful the differential path is,
@@ -1137,12 +1148,17 @@ func (t *TUI) renderFrame() {
 		if !t.options.DisableSynchronizedOutput {
 			buf.WriteString("\x1b[?2026l")
 		}
+		if t.stopped.Load() || t.suspended.Load() {
+			return
+		}
 		t.teeFrame(frameMode, len(rows), termRows, frameDiffs, frameMaxDiffRow, buf.Bytes())
 		_, _ = t.term.Write(buf.Bytes())
 		t.mu.Lock()
 		t.prevFrame = rows
 		t.prevWidth = cols
-		t.firstFrame = false
+		if t.firstFrameGen == frameGen {
+			t.firstFrame = false
+		}
 		t.mu.Unlock()
 		return
 	}
@@ -1201,14 +1217,27 @@ func (t *TUI) renderFrame() {
 		buf.WriteString("\x1b[?2026l")
 	}
 
+	if t.stopped.Load() || t.suspended.Load() {
+		return
+	}
 	t.teeFrame(frameMode, len(rows), termRows, frameDiffs, frameMaxDiffRow, buf.Bytes())
 	_, _ = t.term.Write(buf.Bytes())
 
 	t.mu.Lock()
 	t.prevFrame = rows
 	t.prevWidth = cols
-	t.firstFrame = false
+	if t.firstFrameGen == frameGen {
+		t.firstFrame = false
+	}
 	t.mu.Unlock()
+}
+
+// Write forwards raw bytes through the underlying terminal's synchronized writer.
+func (t *TUI) Write(p []byte) (int, error) {
+	if t.stopped.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return t.term.Write(p)
 }
 
 // EnableMouse enables SGR mouse reporting. Safe to call multiple times.
@@ -1285,6 +1314,7 @@ func (t *TUI) onTerminalInput(data []byte) {
 func (t *TUI) onTerminalResize() {
 	t.mu.Lock()
 	t.firstFrame = true
+	t.firstFrameGen++
 	t.mu.Unlock()
 
 	cols, rows := t.term.Size()

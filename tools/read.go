@@ -31,6 +31,11 @@ type DefaultReadOperations struct{}
 
 func (d DefaultReadOperations) ReadFile(path string) ([]byte, error)  { return os.ReadFile(path) }
 func (d DefaultReadOperations) Stat(path string) (os.FileInfo, error) { return os.Stat(path) }
+func (d DefaultReadOperations) ReadDir(path string) ([]os.DirEntry, error) {
+	return os.ReadDir(path)
+}
+
+const maxReadFileBytes int64 = 50 * 1024 * 1024
 
 // ReadMediaKind is the non-text payload a unified read call can dispatch.
 type ReadMediaKind string
@@ -171,7 +176,17 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 				return resultErrf("file not found: %s", target)
 			}
 			if info.IsDir() {
-				entries, err := os.ReadDir(resolved)
+				var (
+					entries []os.DirEntry
+					err     error
+				)
+				if dirOps, ok := operations.(interface {
+					ReadDir(path string) ([]os.DirEntry, error)
+				}); ok {
+					entries, err = dirOps.ReadDir(resolved)
+				} else {
+					entries, err = os.ReadDir(resolved)
+				}
 				if err != nil {
 					return resultErrf("cannot read directory: %s", target)
 				}
@@ -182,10 +197,10 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 					if entry.IsDir() {
 						name += "/"
 					}
-					info, _ := entry.Info()
+					entryInfo, _ := entry.Info()
 					size := ""
-					if info != nil && !entry.IsDir() {
-						size = fmt.Sprintf("  (%s)", FormatSize(info.Size()))
+					if entryInfo != nil && !entry.IsDir() {
+						size = fmt.Sprintf("  (%s)", FormatSize(entryInfo.Size()))
 					}
 					sb.WriteString(fmt.Sprintf("  %s%s\n", name, size))
 				}
@@ -193,6 +208,25 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 			}
 			if !info.Mode().IsRegular() {
 				return resultErrf("cannot read non-regular file: %s", target)
+			}
+
+			// Dispatch media files known by extension before loading the full file into memory.
+			if kind := classifyReadPath(resolved, nil); kind == ReadMediaImage || kind == ReadMediaPDF || kind == ReadMediaVideo {
+				if cfg.MediaHandler == nil {
+					switch kind {
+					case ReadMediaImage:
+						return resultErrf("Cannot read %q as an image from this read tool. Use a media-capable agent, or pass a MediaHandler.", target)
+					case ReadMediaPDF:
+						return resultErrf("%s is a PDF; PDF extraction is not configured on this read tool.", target)
+					default:
+						return resultErrf("%s is a video; video analysis is not configured on this read tool.", target)
+					}
+				}
+				return cfg.MediaHandler(ctx, kind, []string{resolved}, input)
+			}
+
+			if info.Size() > maxReadFileBytes {
+				return resultErrf("file too large to read (%s; limit %s): %s", FormatSize(info.Size()), FormatSize(maxReadFileBytes), target)
 			}
 
 			data, err := operations.ReadFile(resolved)
@@ -219,7 +253,7 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 				if renderErr != nil {
 					return resultErrf("failed to read notebook %s: %w", target, renderErr)
 				}
-				return truncateReadText(rendered, cfg)
+				return truncateObservedReadTextWithOffset(rendered, cfg, input.Offset, nil)
 			}
 
 			if looksBinary(data) {
@@ -230,7 +264,7 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 			if input.Offset != nil || input.Limit != nil {
 				content = sliceLines(content, input.Offset, input.Limit)
 			}
-			return truncateObservedReadText(content, cfg, func(truncated bool) error {
+			return truncateObservedReadTextWithOffset(content, cfg, input.Offset, func(truncated bool) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -244,10 +278,14 @@ func NewReadTool(cwd string, cfg *ReadToolConfig) *agentcore.Tool {
 }
 
 func truncateReadText(content string, cfg *ReadToolConfig) (any, error) {
-	return truncateObservedReadText(content, cfg, nil)
+	return truncateObservedReadTextWithOffset(content, cfg, nil, nil)
 }
 
 func truncateObservedReadText(content string, cfg *ReadToolConfig, observe func(bool) error) (any, error) {
+	return truncateObservedReadTextWithOffset(content, cfg, nil, observe)
+}
+
+func truncateObservedReadTextWithOffset(content string, cfg *ReadToolConfig, offset *int, observe func(bool) error) (any, error) {
 	truncation := TruncateHead(content, TruncationOptions{
 		MaxLines: int(cfg.MaxLines),
 		MaxBytes: int(cfg.MaxBytes),
@@ -256,6 +294,10 @@ func truncateObservedReadText(content string, cfg *ReadToolConfig, observe func(
 		if err := observe(truncation.Truncated); err != nil {
 			return resultErrf("record successful text-read version: %w", err)
 		}
+	}
+	startOffset := 0
+	if offset != nil && *offset > 0 {
+		startOffset = *offset - 1
 	}
 	output := truncation.Content
 	if truncation.Truncated {
@@ -268,7 +310,7 @@ func truncateObservedReadText(content string, cfg *ReadToolConfig, observe func(
 		if truncation.FirstLineExceeds {
 			notices = append(notices, "first line exceeds byte limit")
 		}
-		nextOffset := truncation.OutputLines + 1
+		nextOffset := startOffset + truncation.OutputLines + 1
 		if truncation.OutputLines > 0 {
 			notices = append(notices, fmt.Sprintf("continue with offset=%d and limit", nextOffset))
 		}

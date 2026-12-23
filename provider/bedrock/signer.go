@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -20,21 +21,34 @@ const (
 
 // signRequest signs an http.Request with AWS SigV4 for the Bedrock service.
 func signRequest(req *http.Request, body []byte, accessKey, secretKey, sessionToken, region string) error {
-	t := time.Now().UTC()
+	return signRequestAt(req, body, accessKey, secretKey, sessionToken, region, time.Now().UTC())
+}
+
+func signRequestAt(req *http.Request, body []byte, accessKey, secretKey, sessionToken, region string, now time.Time) error {
+	t := now.UTC()
 	dateStamp := t.Format("20060102")
 	amzDate := t.Format("20060102T150405Z")
 
+	// Set headers that must be included in the signature before canonicalizing.
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Amz-Date", amzDate)
+	if sessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", sessionToken)
+	}
+	req.Header.Del("Authorization")
+
+	// Preserve SigV4 wire escaping for characters (such as ':' in model IDs)
+	// that Go's default path escaper leaves literal. RawPath governs the wire
+	// path, while canonicalURI double-encodes it per non-S3 SigV4 rules.
+	if req.URL != nil && req.URL.RawPath == "" && req.URL.Path != "" {
+		if wire := awsPathEncode(req.URL.Path); wire != req.URL.EscapedPath() {
+			req.URL.RawPath = wire
+		}
+	}
+
 	// Canonical request
 	canonicalHeaders, signedHeaders := canonicalHeaderString(req, amzDate, sessionToken)
-	payloadHash := sha256Hex(body)
-	canonicalReq := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
-		req.Method,
-		canonicalURI(req.URL.Path),
-		canonicalQuery(req.URL.RawQuery),
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	)
+	canonicalReq := buildCanonicalRequest(req, body, canonicalHeaders, signedHeaders)
 
 	// String to sign
 	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, serviceName)
@@ -54,51 +68,140 @@ func signRequest(req *http.Request, body []byte, accessKey, secretKey, sessionTo
 		algorithm, accessKey, credentialScope, signedHeaders, signature,
 	)
 	req.Header.Set("Authorization", authHeader)
-	req.Header.Set("X-Amz-Date", amzDate)
-	if sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", sessionToken)
-	}
-	req.Header.Set("Content-Type", "application/json")
 
 	return nil
+}
+
+func buildCanonicalRequest(req *http.Request, body []byte, canonicalHeaders, signedHeaders string) string {
+	return fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
+		req.Method,
+		canonicalURI(req.URL.EscapedPath()),
+		canonicalQuery(req.URL.RawQuery),
+		canonicalHeaders,
+		signedHeaders,
+		sha256Hex(body),
+	)
+}
+
+// awsEncode applies RFC 3986 percent-encoding as required by AWS SigV4:
+// unreserved characters (A-Z a-z 0-9 - _ . ~) remain literal; all others
+// become uppercase %XX hex escapes.
+func awsEncode(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
+// canonicalURI encodes each path segment per SigV4 rules while keeping '/'
+// separators. Passing req.URL.EscapedPath() produces the double-encoded form
+// required by non-S3 services (e.g. ':' on the wire as %3A becomes %253A).
+
+// awsPathEncode percent-encodes each path segment per RFC 3986 while keeping
+// '/' separators. Unlike Go's default path escaping, it encodes ':' as %3A.
+func awsPathEncode(path string) string {
+	if path == "" {
+		return "/"
+	}
+	segments := strings.Split(path, "/")
+	for i, seg := range segments {
+		segments[i] = awsEncode(seg)
+	}
+	return strings.Join(segments, "/")
 }
 
 func canonicalURI(path string) string {
 	if path == "" {
 		return "/"
 	}
-	return path
+	segments := strings.Split(path, "/")
+	for i, seg := range segments {
+		segments[i] = awsEncode(seg)
+	}
+	return strings.Join(segments, "/")
 }
 
 func canonicalQuery(query string) string {
 	if query == "" {
 		return ""
 	}
+	type pair struct{ k, v string }
 	parts := strings.Split(query, "&")
-	sort.Strings(parts)
-	return strings.Join(parts, "&")
+	pairs := make([]pair, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		rawK, rawV, _ := strings.Cut(part, "=")
+		k, err := url.QueryUnescape(rawK)
+		if err != nil {
+			k = rawK
+		}
+		v, err := url.QueryUnescape(rawV)
+		if err != nil {
+			v = rawV
+		}
+		pairs = append(pairs, pair{k: awsEncode(k), v: awsEncode(v)})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	encoded := make([]string, len(pairs))
+	for i, p := range pairs {
+		encoded[i] = p.k + "=" + p.v
+	}
+	return strings.Join(encoded, "&")
 }
 
 func canonicalHeaderString(req *http.Request, amzDate, sessionToken string) (string, string) {
-	h := req.Header.Clone()
-	h.Set("Host", req.Host)
-	h.Set("X-Amz-Date", amzDate)
-	if sessionToken != "" {
-		h.Set("X-Amz-Security-Token", sessionToken)
+	lower := make(map[string][]string, len(req.Header)+3)
+	for k, vals := range req.Header {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "authorization" {
+			continue
+		}
+		lower[lk] = append(lower[lk], vals...)
 	}
-	delete(h, "Authorization")
 
-	keys := make([]string, 0, len(h))
-	for k := range h {
-		keys = append(keys, strings.ToLower(k))
+	host := req.Host
+	if host == "" && req.URL != nil {
+		host = req.URL.Host
+	}
+	lower["host"] = []string{host}
+	lower["x-amz-date"] = []string{amzDate}
+	if sessionToken != "" {
+		lower["x-amz-security-token"] = []string{sessionToken}
+	}
+
+	keys := make([]string, 0, len(lower))
+	for k := range lower {
+		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
 	var b strings.Builder
 	for _, k := range keys {
+		vals := make([]string, len(lower[k]))
+		for i, v := range lower[k] {
+			vals[i] = strings.Join(strings.Fields(v), " ")
+		}
 		b.WriteString(k)
 		b.WriteString(":")
-		b.WriteString(strings.Join(h[http.CanonicalHeaderKey(k)], ","))
+		b.WriteString(strings.Join(vals, ","))
 		b.WriteString("\n")
 	}
 	return b.String(), strings.Join(keys, ";")

@@ -77,7 +77,7 @@ func (t *Table) SetTheme(th TableTheme) {
 }
 
 func (t *Table) OnSelect(fn func(int)) { t.mu.Lock(); t.onSelect = fn; t.mu.Unlock() }
-func (t *Table) OnCancel(fn func())     { t.mu.Lock(); t.onCancel = fn; t.mu.Unlock() }
+func (t *Table) OnCancel(fn func())    { t.mu.Lock(); t.onCancel = fn; t.mu.Unlock() }
 
 func (t *Table) Selected() int {
 	t.mu.RLock()

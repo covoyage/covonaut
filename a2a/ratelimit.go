@@ -4,8 +4,14 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	defaultMaxRateLimitBuckets = 10000
+	a2aErrorRateLimited        = -32009
 )
 
 // ---------------------------------------------------------------------------
@@ -14,12 +20,14 @@ import (
 
 // RateLimiter implements a per-IP token bucket rate limiter.
 type RateLimiter struct {
-	mu        sync.RWMutex
-	buckets   map[string]*bucket
-	rate      float64   // tokens per second
-	capacity  int       // bucket capacity
+	mu              sync.RWMutex
+	buckets         map[string]*bucket
+	rate            float64 // tokens per second
+	capacity        int     // bucket capacity
+	maxBuckets      int
 	cleanupInterval time.Duration
-	stop      chan struct{}
+	stop            chan struct{}
+	stopOnce        sync.Once
 }
 
 type bucket struct {
@@ -35,6 +43,7 @@ func NewRateLimiter(rate float64, capacity int) *RateLimiter {
 		buckets:         make(map[string]*bucket),
 		rate:            rate,
 		capacity:        capacity,
+		maxBuckets:      defaultMaxRateLimitBuckets,
 		cleanupInterval: 5 * time.Minute,
 		stop:            make(chan struct{}),
 	}
@@ -44,7 +53,9 @@ func NewRateLimiter(rate float64, capacity int) *RateLimiter {
 
 // Stop stops the rate limiter's background cleanup goroutine.
 func (rl *RateLimiter) Stop() {
-	close(rl.stop)
+	rl.stopOnce.Do(func() {
+		close(rl.stop)
+	})
 }
 
 // cleanupLoop periodically removes stale buckets.
@@ -66,6 +77,10 @@ func (rl *RateLimiter) purgeStale() {
 	cutoff := time.Now().Add(-rl.cleanupInterval)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.purgeStaleLocked(cutoff)
+}
+
+func (rl *RateLimiter) purgeStaleLocked(cutoff time.Time) {
 	for ip, b := range rl.buckets {
 		if b.lastCheck.Before(cutoff) {
 			delete(rl.buckets, ip)
@@ -75,17 +90,40 @@ func (rl *RateLimiter) purgeStale() {
 
 // Allow checks if the given IP has enough tokens for a single request.
 func (rl *RateLimiter) Allow(ip string) bool {
+	if rl.capacity <= 0 {
+		return false
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	now := time.Now()
 	b, ok := rl.buckets[ip]
 	if !ok {
-		b = &bucket{tokens: float64(rl.capacity) - 1, lastCheck: time.Now()}
+		maxB := rl.maxBuckets
+		if maxB <= 0 {
+			maxB = defaultMaxRateLimitBuckets
+		}
+		if len(rl.buckets) >= maxB {
+			rl.purgeStaleLocked(now.Add(-rl.cleanupInterval))
+		}
+		if len(rl.buckets) >= maxB {
+			var oldestIP string
+			var oldestTime time.Time
+			for k, candidate := range rl.buckets {
+				if oldestIP == "" || candidate.lastCheck.Before(oldestTime) {
+					oldestIP = k
+					oldestTime = candidate.lastCheck
+				}
+			}
+			if oldestIP != "" {
+				delete(rl.buckets, oldestIP)
+			}
+		}
+		b = &bucket{tokens: float64(rl.capacity) - 1, lastCheck: now}
 		rl.buckets[ip] = b
 		return true
 	}
 
-	now := time.Now()
 	elapsed := now.Sub(b.lastCheck).Seconds()
 	b.tokens = minFloat(float64(rl.capacity), b.tokens+elapsed*rl.rate)
 	b.lastCheck = now
@@ -105,11 +143,15 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 			ip = r.RemoteAddr
 		}
 		if !rl.Allow(ip) {
+			if strings.HasPrefix(r.URL.Path, restPrefix+"/") || r.URL.Path == restPrefix {
+				writeRESTError(w, http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
 				JSONRPC: "2.0",
-				Error:   &JSONRPCError{Code: -32006, Message: "rate limit exceeded"},
+				Error:   &JSONRPCError{Code: a2aErrorRateLimited, Message: "rate limit exceeded"},
 			})
 			return
 		}

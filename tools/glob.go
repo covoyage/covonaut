@@ -21,6 +21,10 @@ type GlobOperations interface {
 type DefaultGlobOperations struct{}
 
 func (d DefaultGlobOperations) Glob(pattern string, cwd string, limit int) ([]string, error) {
+	return globWithContext(context.Background(), pattern, cwd, limit)
+}
+
+func globWithContext(ctx context.Context, pattern string, cwd string, limit int) ([]string, error) {
 	var results []string
 	seen := make(map[string]bool)
 
@@ -36,6 +40,9 @@ func (d DefaultGlobOperations) Glob(pattern string, cwd string, limit int) ([]st
 	err := filepath.WalkDir(searchDir, func(path string, info os.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return filepath.SkipAll
 		}
 		if info.IsDir() {
 			// Skip common directories.
@@ -65,6 +72,9 @@ func (d DefaultGlobOperations) Glob(pattern string, cwd string, limit int) ([]st
 		}
 		return nil
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	return results, err
 }
@@ -132,7 +142,15 @@ func NewGlobTool(cwd string, cfg *GlobToolConfig) *agentcore.Tool {
 				limit = *input.Limit
 			}
 
-			results, err := cfg.Operations.Glob(input.Pattern, searchPath, limit)
+			var (
+				results []string
+				err     error
+			)
+			if _, isDefault := cfg.Operations.(DefaultGlobOperations); isDefault {
+				results, err = globWithContext(ctx, input.Pattern, searchPath, limit)
+			} else {
+				results, err = cfg.Operations.Glob(input.Pattern, searchPath, limit)
+			}
 			if err != nil {
 				return resultErrf("glob failed: %w", err)
 			}

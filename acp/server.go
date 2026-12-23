@@ -37,15 +37,18 @@ type Server struct {
 	pendingMu sync.Mutex
 
 	// Capabilities advertised by the client in initialize (fs, terminal).
-	clientCaps   *ClientCapabilities
-	clientCapsMu sync.RWMutex
-	prompts      sync.WaitGroup
-	urlMu        sync.Mutex
-	urlFlows     map[string]urlFlow
-	nextURLID    atomic.Uint64
-	urlClosed    bool
-	unpromptedMu sync.Mutex
-	unprompted   map[string]struct{}
+	clientCaps    *ClientCapabilities
+	clientCapsMu  sync.RWMutex
+	prompts       sync.WaitGroup
+	urlMu         sync.Mutex
+	urlFlows      map[string]urlFlow
+	nextURLID     atomic.Uint64
+	urlClosed     bool
+	unpromptedMu  sync.Mutex
+	unprompted    map[string]struct{}
+	authMu        sync.RWMutex
+	authRequired  bool
+	authenticated bool
 }
 
 // acpResponse carries a routed client response to a waiting outbound request.
@@ -77,16 +80,18 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.AuthProvider == nil {
 		cfg.AuthProvider = &noopAuthProvider{}
 	}
+	authRequired := len(cfg.AuthProvider.AuthMethods()) > 0
 
 	return &Server{
-		sessionMgr: cfg.SessionManager,
-		agentInfo:  cfg.AgentInfo,
-		authProv:   cfg.AuthProvider,
-		logger:     cfg.Logger,
-		reader:     bufio.NewReader(cfg.Reader),
-		rawReader:  cfg.Reader,
-		writer:     cfg.Writer,
-		pending:    make(map[string]chan acpResponse),
+		authRequired: authRequired,
+		sessionMgr:   cfg.SessionManager,
+		agentInfo:    cfg.AgentInfo,
+		authProv:     cfg.AuthProvider,
+		logger:       cfg.Logger,
+		reader:       bufio.NewReader(cfg.Reader),
+		rawReader:    cfg.Reader,
+		writer:       cfg.Writer,
+		pending:      make(map[string]chan acpResponse),
 	}
 }
 
@@ -121,10 +126,31 @@ func (s *Server) Run(ctx context.Context) error {
 		line []byte
 		err  error
 	}
+	const maxACPMessageBytes = 16 << 20
+	readBoundedLine := func() ([]byte, error) {
+		var line []byte
+		for {
+			frag, err := s.reader.ReadSlice('\n')
+			if len(line)+len(frag) > maxACPMessageBytes {
+				return nil, fmt.Errorf("message exceeds maximum size of %d bytes", maxACPMessageBytes)
+			}
+			line = append(line, frag...)
+			if err == nil {
+				return line, nil
+			}
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if err == io.EOF && len(line) > 0 {
+				return line, nil
+			}
+			return line, err
+		}
+	}
 	reads := make(chan readResult, 1)
 	go func() {
 		for {
-			line, err := s.reader.ReadBytes('\n')
+			line, err := readBoundedLine()
 			select {
 			case reads <- readResult{line: line, err: err}:
 			case <-ctx.Done():
@@ -435,6 +461,15 @@ func (s *Server) handleRequest(ctx context.Context, req *JSONRPCRequest) {
 			s.writeError(req.ID, -32603, "Internal error", err.Error())
 		}
 	}()
+	if s.authRequired && req.Method != "initialize" && req.Method != "authenticate" {
+		s.authMu.RLock()
+		ok := s.authenticated
+		s.authMu.RUnlock()
+		if !ok {
+			s.writeError(req.ID, -32000, "Authentication required", "authenticate before calling session methods")
+			return
+		}
+	}
 	switch req.Method {
 	case "initialize":
 		s.handleInitialize(req)
@@ -599,6 +634,9 @@ func (s *Server) handleAuthenticateContext(ctx context.Context, req *JSONRPCRequ
 		s.writeError(req.ID, -32000, "Authentication required", err.Error())
 		return
 	}
+	s.authMu.Lock()
+	s.authenticated = true
+	s.authMu.Unlock()
 	s.writeResponse(req.ID, AuthenticateResult{})
 }
 
@@ -723,6 +761,7 @@ func (s *Server) handleLoadSessionContext(ctx context.Context, req *JSONRPCReque
 
 	if err := s.replaySession(state); err != nil {
 		s.logger.Error("replay ACP history", "session_id", state.SessionID, "error", err)
+		_ = s.sessionMgr.CloseSession(ctx, state.SessionID)
 		s.writeError(req.ID, -32603, "Invalid persisted session history", err.Error())
 		return
 	}
@@ -858,6 +897,7 @@ func (s *Server) handleSessionRelease(ctx context.Context, req *JSONRPCRequest) 
 		s.writeError(req.ID, -32603, "Session lifecycle failed", err.Error())
 		return
 	}
+	s.clearURLs(params.SessionID, false)
 	s.writeResponse(req.ID, struct{}{})
 }
 

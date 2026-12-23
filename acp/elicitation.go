@@ -124,7 +124,7 @@ func (s *Server) requestForm(ctx context.Context, sessionID, toolCallID, message
 		return nil, err
 	}
 	var result CreateElicitationResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if err := decodeForm(raw, &result); err != nil {
 		return nil, fmt.Errorf("invalid elicitation response: %w", err)
 	}
 	switch result.Action {
@@ -314,6 +314,11 @@ func (property formProperty) validateValue(value any) error {
 			address, err := url.ParseRequestURI(text)
 			if err != nil || address.Scheme == "" {
 				return fmt.Errorf("invalid URI")
+			}
+			switch strings.ToLower(address.Scheme) {
+			case "http", "https":
+			default:
+				return fmt.Errorf("invalid URI scheme: %s", address.Scheme)
 			}
 		case "date", "date-time":
 			layout := time.DateOnly

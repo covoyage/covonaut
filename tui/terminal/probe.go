@@ -108,7 +108,7 @@ func (p *probeState) feed(data []byte) (leading []byte, done bool) {
 				// too big to ever be a reply — then return it as input so the
 				// user's keystrokes are never swallowed indefinitely.
 				if len(b) > LaxProbeMaxBuf {
-					return p.drain(), !p.lax && p.done
+					return append(leading, p.drain()...), !p.lax && p.done
 				}
 				return leading, !p.lax && p.done
 			}
@@ -123,7 +123,7 @@ func (p *probeState) feed(data []byte) (leading []byte, done bool) {
 			if n == 0 {
 				// Truncated CSI, wait for more bytes (bounded as above).
 				if len(b) > LaxProbeMaxBuf {
-					return p.drain(), !p.lax && p.done
+					return append(leading, p.drain()...), !p.lax && p.done
 				}
 				return leading, !p.lax && p.done
 			}
@@ -156,6 +156,16 @@ func (p *probeState) drain() []byte {
 	b := p.buf
 	p.buf = nil
 	return b
+}
+
+func (p *probeState) hasPendingReplyPrefix() bool {
+	if len(p.buf) == 0 {
+		return false
+	}
+	if bytes.HasPrefix(p.buf, dcsXTSeq) || (len(p.buf) < len(dcsXTSeq) && bytes.HasPrefix(dcsXTSeq, p.buf)) {
+		return true
+	}
+	return len(p.buf) >= 2 && p.buf[0] == 0x1b && p.buf[1] == '['
 }
 
 // scanCSI consumes one single-byte-final CSI sequence from b, which must start

@@ -2,6 +2,7 @@ package component
 
 import (
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unicode"
@@ -351,31 +352,85 @@ func mergeMarkdownTheme(t MarkdownTheme) MarkdownTheme {
 	return d
 }
 
-// defaultImageRenderer inlines local files / data URIs. Remote http(s) URLs
-// stay as labelled links — the renderer never fetches the network.
-func defaultImageRenderer(alt, url string, width int64) []string {
-	if url == "" {
+// defaultImageRenderer inlines data:image/ URIs only. Arbitrary local
+// filesystem paths, file:// URIs, and remote http(s) URLs stay as labelled
+// links by default to avoid untrusted markdown reading local files. Callers
+// that want local image rendering can explicitly opt in with
+// NewRootedImageRenderer.
+func defaultImageRenderer(alt, rawURL string, width int64) []string {
+	if rawURL == "" {
 		return nil
 	}
-	lower := strings.ToLower(url)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	lower := strings.ToLower(rawURL)
+	if !strings.HasPrefix(lower, "data:image/") {
 		return nil
 	}
-	var (
-		img *Image
-		err error
-	)
-	switch {
-	case strings.HasPrefix(lower, "data:image/"):
-		img, err = imageFromDataURI(url)
-	case strings.HasPrefix(lower, "file://"):
-		img, err = NewImageFromFile(strings.TrimPrefix(url, "file://"))
-	default:
-		img, err = NewImageFromFile(url)
-	}
+	img, err := imageFromDataURI(rawURL)
 	if err != nil || img == nil {
 		return nil
 	}
+	return renderInlineMarkdownImage(img, width)
+}
+
+// NewRootedImageRenderer returns an ImageRenderer that permits data:image/ URIs
+// and local files strictly contained within rootDir (after resolving symlinks).
+func NewRootedImageRenderer(rootDir string) func(alt, rawURL string, width int64) []string {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return defaultImageRenderer
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return defaultImageRenderer
+	}
+	return func(alt, rawURL string, width int64) []string {
+		if rawURL == "" {
+			return nil
+		}
+		lower := strings.ToLower(rawURL)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			return nil
+		}
+		var (
+			img *Image
+			err error
+		)
+		if strings.HasPrefix(lower, "data:image/") {
+			img, err = imageFromDataURI(rawURL)
+		} else {
+			path := rawURL
+			if strings.HasPrefix(lower, "file://") {
+				u, perr := url.Parse(rawURL)
+				if perr != nil {
+					return nil
+				}
+				host := strings.ToLower(u.Hostname())
+				if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+					return nil
+				}
+				path = u.Path
+			}
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(realRoot, path)
+			}
+			realPath, rerr := filepath.EvalSymlinks(path)
+			if rerr != nil {
+				return nil
+			}
+			rel, rerr := filepath.Rel(realRoot, realPath)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil
+			}
+			img, err = NewImageFromFile(realPath)
+		}
+		if err != nil || img == nil {
+			return nil
+		}
+		return renderInlineMarkdownImage(img, width)
+	}
+}
+
+func renderInlineMarkdownImage(img *Image, width int64) []string {
 	if width <= 0 {
 		width = 40
 	}

@@ -1733,3 +1733,63 @@ func TestUpdateDataModelUnmarshalDirectMalformedJSON(t *testing.T) {
 		t.Fatal("expected error for malformed JSON")
 	}
 }
+
+func TestNilCatalogAndValidationHardening(t *testing.T) {
+	var nilCat *Catalog
+	if nilCat.HasComponent("Text") {
+		t.Fatal("nil catalog should return false for HasComponent")
+	}
+	if nilCat.HasFunction("required") {
+		t.Fatal("nil catalog should return false for HasFunction")
+	}
+	srf := &Surface{
+		ID: "s",
+		Components: map[string]Component{
+			"root": Card("root", "missing"),
+		},
+	}
+	errs := ValidateSurfaceTree(srf, nil)
+	if len(errs) == 0 {
+		t.Fatal("expected undefined child error with nil catalog")
+	}
+	if errs := ValidateSurfaceTree(nil, BasicCatalog()); len(errs) == 0 {
+		t.Fatal("expected validation error for nil surface")
+	}
+
+	// Duplicate component IDs in UpdateComponents.
+	dupErrs := ValidateEnvelope(NewUpdateComponents("s", Text("a", "1"), Text("a", "2")), BasicCatalog())
+	if len(dupErrs) == 0 {
+		t.Fatal("expected duplicate component id error")
+	}
+
+	// Invalid JSON Pointer syntax in UpdateDataModel.
+	ptrErrs := ValidateEnvelope(NewUpdateDataModel("s", "no-leading-slash", 1), BasicCatalog())
+	if len(ptrErrs) == 0 {
+		t.Fatal("expected invalid JSON pointer error")
+	}
+	escErrs := ValidateEnvelope(NewUpdateDataModel("s", "/bad~2escape", 1), BasicCatalog())
+	if len(escErrs) == 0 {
+		t.Fatal("expected invalid JSON pointer escape error")
+	}
+
+	// Unknown function call caught against catalog.
+	fnErrs := ValidateEnvelope(NewUpdateComponents("s", NewComponent("t", "Text", map[string]any{
+		"text": Call("bogusFunc", map[string]any{"x": 1}),
+	})), BasicCatalog())
+	if len(fnErrs) == 0 {
+		t.Fatal("expected unknown function error")
+	}
+
+	// ButtonChild references a child component ID recognized by BasicCatalog.
+	btn := ButtonChild("b", "lbl", EventAction("go", nil))
+	btnTree := &Surface{
+		ID: "s",
+		Components: map[string]Component{
+			"root": btn,
+			"lbl":  Text("lbl", "Click"),
+		},
+	}
+	if errs := ValidateSurfaceTree(btnTree, BasicCatalog()); len(errs) != 0 {
+		t.Fatalf("unexpected errors for ButtonChild tree: %v", errs)
+	}
+}

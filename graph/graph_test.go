@@ -639,3 +639,42 @@ func TestNodeError(t *testing.T) {
 		t.Fatal("expected non-empty error message")
 	}
 }
+
+func TestConditionalEdge_UnactivatedEdgeDoesNotLeakIntoJoin(t *testing.T) {
+	g := NewGraph()
+	_ = g.AddNode("a", constStep("a", "LEAK"))
+	_ = g.AddNode("b", constStep("b", "GOOD"))
+	_ = g.AddNode("c", identityStep("c"))
+	_ = g.AddConditionalEdge("a", func(_ context.Context, _ string) string {
+		return "b"
+	}, []string{"b", "c"})
+	_ = g.AddEdge("b", "c")
+	cg, err := g.Compile(CompileOptions{EntryNode: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cg.Run(context.Background(), "in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "GOOD" {
+		t.Fatalf("out = %q, want GOOD (unactivated edge leaked)", out)
+	}
+	outRunner, err := NewDAGRunner(cg).Run(context.Background(), "in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outRunner != "GOOD" {
+		t.Fatalf("runner out = %q, want GOOD", outRunner)
+	}
+}
+
+func TestGraphRejectsNilStep(t *testing.T) {
+	g := NewGraph()
+	if err := g.AddNode("a", nil); err == nil {
+		t.Fatal("expected error for nil Step")
+	}
+	if err := g.AddStreamNode("s", nil); err == nil {
+		t.Fatal("expected error for nil StreamStep")
+	}
+}

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+const maxPTCRequestBytes = 10 * 1024 * 1024
 
 // defaultPTCAllowedTools is the conservative default set of tools a
 // sandboxed execute_code script may call via Programmatic Tool Calling
@@ -114,8 +117,12 @@ func (s *ptcServer) handle(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
-	data, err := io.ReadAll(conn)
+	data, err := io.ReadAll(io.LimitReader(conn, maxPTCRequestBytes+1))
 	if err != nil || len(data) == 0 {
+		return
+	}
+	if len(data) > maxPTCRequestBytes {
+		s.reply(conn, ptcResponse{Error: "request too large"})
 		return
 	}
 	var req ptcRequest
@@ -123,7 +130,7 @@ func (s *ptcServer) handle(ctx context.Context, conn net.Conn) {
 		s.reply(conn, ptcResponse{Error: "invalid request"})
 		return
 	}
-	if req.Token != s.token {
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.token)) != 1 {
 		s.reply(conn, ptcResponse{ID: req.ID, Error: "unauthorized"})
 		return
 	}

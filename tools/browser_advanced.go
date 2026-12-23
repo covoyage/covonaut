@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -72,12 +72,27 @@ func (r *OrphanReaper) ReapOrphans() (int, error) {
 
 	reaped := 0
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "agent-browser-") {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasPrefix(entry.Name(), "agent-browser-") {
 			continue
 		}
 
 		dirPath := filepath.Join(r.socketDir, entry.Name())
+		dirInfo, err := os.Lstat(dirPath)
+		if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+			continue
+		}
+		if !isOwnedByCurrentUser(dirInfo) {
+			continue
+		}
+
 		ownerPIDPath := filepath.Join(dirPath, "owner_pid")
+		ownerInfo, err := os.Lstat(ownerPIDPath)
+		if err != nil || ownerInfo.Mode()&os.ModeSymlink != 0 || !ownerInfo.Mode().IsRegular() {
+			continue
+		}
+		if !isOwnedByCurrentUser(ownerInfo) {
+			continue
+		}
 
 		pidData, err := os.ReadFile(ownerPIDPath)
 		if err != nil {
@@ -92,15 +107,19 @@ func (r *OrphanReaper) ReapOrphans() (int, error) {
 		}
 
 		daemonPIDPath := filepath.Join(dirPath, "daemon_pid")
-		if daemonPIDData, err := os.ReadFile(daemonPIDPath); err == nil {
-			var daemonPID int
-			fmt.Sscanf(strings.TrimSpace(string(daemonPIDData)), "%d", &daemonPID)
-			if daemonPID > 0 {
-				killProcess(daemonPID)
+		if daemonInfo, statErr := os.Lstat(daemonPIDPath); statErr == nil &&
+			daemonInfo.Mode()&os.ModeSymlink == 0 && daemonInfo.Mode().IsRegular() &&
+			isOwnedByCurrentUser(daemonInfo) {
+			if daemonPIDData, err := os.ReadFile(daemonPIDPath); err == nil {
+				var daemonPID int
+				fmt.Sscanf(strings.TrimSpace(string(daemonPIDData)), "%d", &daemonPID)
+				if daemonPID > 1 && daemonPID != os.Getpid() && isAgentBrowserProcess(daemonPID) {
+					killProcess(daemonPID)
+				}
 			}
 		}
 
-		os.RemoveAll(dirPath)
+		_ = os.RemoveAll(dirPath)
 		reaped++
 	}
 
@@ -153,11 +172,25 @@ func NeedsLightpandaFallback(engine string, snapshot string, screenshotSize int,
 }
 
 func AnnotateLightpandaFallback(result map[string]any) {
+	if result == nil {
+		return
+	}
 	result["browser_engine_fallback"] = "chrome"
 	result["fallback_warning"] = "Lightpanda returned empty/broken result, automatically retried with Chrome"
 }
 
 func RunChromeFallbackCommand(ctx context.Context, command string, args map[string]any, timeout time.Duration) (map[string]any, error) {
+	return runChromeFallbackCommand(ctx, command, args, timeout, false)
+}
+
+func runChromeFallbackCommand(ctx context.Context, command string, args map[string]any, timeout time.Duration, allowPrivate bool) (map[string]any, error) {
+	if command == "navigate" {
+		rawURL, _ := args["url"].(string)
+		if _, err := validateURL(rawURL, allowPrivate); err != nil {
+			return nil, fmt.Errorf("fallback URL validation failed: %w", err)
+		}
+	}
+
 	chrome, err := FindChrome()
 	if err != nil {
 		return nil, fmt.Errorf("chrome not found for fallback: %w", err)
@@ -271,12 +304,15 @@ func ValidatePostRedirectURL(finalURL string, originalURL string, allowPrivate b
 }
 
 func getHostname(rawURL string) string {
-	if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
-		if u, err := regexp.Compile(`https?://([^/]+)`); err == nil {
-			if matches := u.FindStringSubmatch(rawURL); len(matches) > 1 {
-				return matches[1]
-			}
-		}
+	candidate := strings.TrimSpace(rawURL)
+	if candidate == "" {
+		return ""
+	}
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	if u, err := url.Parse(candidate); err == nil && u.Hostname() != "" {
+		return u.Hostname()
 	}
 	return rawURL
 }

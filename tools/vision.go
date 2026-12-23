@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,20 +32,41 @@ type DefaultVisionOperations struct {
 	Client *http.Client
 }
 
+var visionPolicy = util.Policy{
+	AllowHTTP:    true,
+	MaxRedirects: 5,
+	ErrorPrefix:  "vision",
+}
+
 func (d DefaultVisionOperations) client() *http.Client {
 	if d.Client != nil {
 		return d.Client
 	}
-	return &http.Client{Timeout: 60 * time.Second}
+	return visionPolicy.NewHTTPClient(60 * time.Second)
 }
 
-func (d DefaultVisionOperations) Download(url string) ([]byte, string, error) {
-	// Validate URL.
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+func (d DefaultVisionOperations) Download(rawURL string) ([]byte, string, error) {
+	return d.DownloadContext(context.Background(), rawURL)
+}
+
+func (d DefaultVisionOperations) DownloadContext(ctx context.Context, rawURL string) ([]byte, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid URL: %w", err)
+	}
+	if d.Client == nil {
+		if err := visionPolicy.CheckURL(u); err != nil {
+			return nil, "", err
+		}
+	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, "", fmt.Errorf("invalid URL: must start with http:// or https://")
 	}
 
-	resp, err := d.client().Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("create request: %w", err)
+	}
+	resp, err := d.client().Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("download failed: %w", err)
 	}
@@ -55,9 +78,12 @@ func (d DefaultVisionOperations) Download(url string) ([]byte, string, error) {
 
 	// Limit download size (50MB).
 	const maxBytes = 50 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > maxBytes {
+		return nil, "", fmt.Errorf("image download exceeds %s limit", FormatSize(maxBytes))
 	}
 
 	// Detect MIME type.
@@ -112,8 +138,9 @@ func detectImageMIME(data []byte) string {
 		return "image/bmp"
 	}
 
-	// TIFF: II or MM
-	if len(data) >= 2 && (data[0] == 'I' && data[1] == 'I') || (data[0] == 'M' && data[1] == 'M') {
+	// TIFF: II*\x00 or MM\x00*
+	if len(data) >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 0x2A && data[3] == 0x00) ||
+		(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2A)) {
 		return "image/tiff"
 	}
 
@@ -158,6 +185,10 @@ type providerVisionOperations struct {
 }
 
 func (o *providerVisionOperations) Analyze(imageData []byte, mimeType, prompt string) (string, error) {
+	return o.AnalyzeContext(context.Background(), imageData, mimeType, prompt)
+}
+
+func (o *providerVisionOperations) AnalyzeContext(ctx context.Context, imageData []byte, mimeType, prompt string) (string, error) {
 	if o.provider == nil {
 		return "", fmt.Errorf("vision provider not configured")
 	}
@@ -166,7 +197,7 @@ func (o *providerVisionOperations) Analyze(imageData []byte, mimeType, prompt st
 	msg = msg.AppendTextBlock(prompt)
 	msg = msg.AppendImageURLBlock(dataURL)
 
-	resp, err := o.provider.Complete(context.Background(), &agentcore.ProviderRequest{
+	resp, err := o.provider.Complete(ctx, &agentcore.ProviderRequest{
 		Model:    o.model,
 		Messages: []agentcore.Message{msg},
 	})
@@ -176,8 +207,12 @@ func (o *providerVisionOperations) Analyze(imageData []byte, mimeType, prompt st
 	return resp.Content, nil
 }
 
-func (o *providerVisionOperations) Download(url string) ([]byte, string, error) {
-	return DefaultVisionOperations{}.Download(url)
+func (o *providerVisionOperations) Download(rawURL string) ([]byte, string, error) {
+	return o.DownloadContext(context.Background(), rawURL)
+}
+
+func (o *providerVisionOperations) DownloadContext(ctx context.Context, rawURL string) ([]byte, string, error) {
+	return DefaultVisionOperations{}.DownloadContext(ctx, rawURL)
 }
 
 // VisionToolInput is the JSON arguments for the vision tool.
@@ -248,6 +283,10 @@ func NewVisionTool(cwd string, cfg *VisionToolConfig) *agentcore.Tool {
 			originalSize := 0
 
 			if input.Base64 != "" {
+				if int64(len(input.Base64)) > cfg.MaxBytes {
+					return resultErrf("image too large: %s base64 (limit: %s). Consider resizing the image before sending.",
+						FormatSize(int64(len(input.Base64))), FormatSize(cfg.MaxBytes))
+				}
 				// Decode base64.
 				imageData, err = base64.StdEncoding.DecodeString(input.Base64)
 				if err != nil {
@@ -257,13 +296,31 @@ func NewVisionTool(cwd string, cfg *VisionToolConfig) *agentcore.Tool {
 			} else {
 				// Load from URL or file.
 				if strings.HasPrefix(input.Image, "http://") || strings.HasPrefix(input.Image, "https://") {
-					imageData, mimeType, err = cfg.Operations.Download(input.Image)
+					if dlCtx, ok := cfg.Operations.(interface {
+						DownloadContext(ctx context.Context, url string) ([]byte, string, error)
+					}); ok {
+						imageData, mimeType, err = dlCtx.DownloadContext(ctx, input.Image)
+					} else {
+						imageData, mimeType, err = cfg.Operations.Download(input.Image)
+					}
 					if err != nil {
 						return resultErrf("failed to download image: %w", err)
 					}
 				} else {
-					// Local file.
+					// Local file: stat first to avoid reading non-regular or giant files.
 					resolved := resolvePath(input.Image, cwd)
+					info, statErr := os.Stat(resolved)
+					if statErr != nil {
+						return resultErrf("failed to stat image file: %w", statErr)
+					}
+					if !info.Mode().IsRegular() {
+						return resultErrf("cannot read non-regular image file: %s", input.Image)
+					}
+					maxRawBytes := cfg.MaxBytes * 3 / 4
+					if info.Size() > maxRawBytes {
+						return resultErrf("image too large: %s raw (base64 limit: %s). Consider resizing the image before sending.",
+							FormatSize(info.Size()), FormatSize(cfg.MaxBytes))
+					}
 					imageData, err = os.ReadFile(resolved)
 					if err != nil {
 						return resultErrf("failed to read image file: %w", err)
@@ -293,7 +350,14 @@ func NewVisionTool(cwd string, cfg *VisionToolConfig) *agentcore.Tool {
 			}
 
 			// Call vision API.
-			analysis, err := cfg.Operations.Analyze(imageData, mimeType, input.Prompt)
+			var analysis string
+			if anCtx, ok := cfg.Operations.(interface {
+				AnalyzeContext(ctx context.Context, imageData []byte, mimeType, prompt string) (string, error)
+			}); ok {
+				analysis, err = anCtx.AnalyzeContext(ctx, imageData, mimeType, input.Prompt)
+			} else {
+				analysis, err = cfg.Operations.Analyze(imageData, mimeType, input.Prompt)
+			}
 			if err != nil {
 				return resultErrf("vision analysis failed: %w", err)
 			}

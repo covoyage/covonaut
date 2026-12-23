@@ -96,7 +96,8 @@ func (lm *LightpandaManager) StartProcess(ctx context.Context, taskID string, he
 	lm.processes[taskID] = process
 
 	if err := lm.waitForCDP(cdpURL, 10*time.Second); err != nil {
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		delete(lm.processes, taskID)
 		return nil, fmt.Errorf("lightpanda CDP not ready: %w", err)
 	}
@@ -142,25 +143,32 @@ func extractPortFromCDPURL(url string) int {
 
 func (lm *LightpandaManager) StopProcess(taskID string) {
 	lm.mu.Lock()
-	defer lm.mu.Unlock()
-
-	if proc, ok := lm.processes[taskID]; ok {
-		if proc.Cmd != nil && proc.Cmd.Process != nil {
-			proc.Cmd.Process.Kill()
-		}
+	proc, ok := lm.processes[taskID]
+	if ok {
 		delete(lm.processes, taskID)
+	}
+	lm.mu.Unlock()
+
+	if ok && proc.Cmd != nil && proc.Cmd.Process != nil {
+		_ = proc.Cmd.Process.Kill()
+		_ = proc.Cmd.Wait()
 	}
 }
 
 func (lm *LightpandaManager) StopAll() {
 	lm.mu.Lock()
-	defer lm.mu.Unlock()
-
+	procs := make([]*LightpandaProcess, 0, len(lm.processes))
 	for id, proc := range lm.processes {
-		if proc.Cmd != nil && proc.Cmd.Process != nil {
-			proc.Cmd.Process.Kill()
-		}
+		procs = append(procs, proc)
 		delete(lm.processes, id)
+	}
+	lm.mu.Unlock()
+
+	for _, proc := range procs {
+		if proc.Cmd != nil && proc.Cmd.Process != nil {
+			_ = proc.Cmd.Process.Kill()
+			_ = proc.Cmd.Wait()
+		}
 	}
 }
 
@@ -182,8 +190,6 @@ type Frame struct {
 func NewSessionRecorder(outputDir string) *SessionRecorder {
 	return &SessionRecorder{
 		outputPath: outputDir,
-		frameChan:  make(chan Frame, 100),
-		doneChan:   make(chan struct{}),
 	}
 }
 
@@ -195,31 +201,37 @@ func (sr *SessionRecorder) StartRecording(ctx context.Context, sessionID string)
 		return fmt.Errorf("already recording")
 	}
 
+	frameChan := make(chan Frame, 100)
+	doneChan := make(chan struct{})
+	sr.frameChan = frameChan
+	sr.doneChan = doneChan
 	sr.isRecording = true
 	sr.frames = nil
 
-	go sr.processFrames(ctx, sessionID)
+	go sr.processFrames(ctx, sessionID, frameChan, doneChan)
 
 	return nil
 }
 
-func (sr *SessionRecorder) processFrames(ctx context.Context, sessionID string) {
+func (sr *SessionRecorder) processFrames(ctx context.Context, _ string, frameChan <-chan Frame, doneChan chan struct{}) {
 	defer func() {
 		sr.mu.Lock()
 		sr.isRecording = false
 		sr.mu.Unlock()
-		close(sr.doneChan)
+		close(doneChan)
 	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case frame, ok := <-sr.frameChan:
+		case frame, ok := <-frameChan:
 			if !ok {
 				return
 			}
+			sr.mu.Lock()
 			sr.frames = append(sr.frames, frame)
+			sr.mu.Unlock()
 		}
 	}
 }
@@ -228,7 +240,7 @@ func (sr *SessionRecorder) AddFrame(data []byte, format string) {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 
-	if !sr.isRecording {
+	if !sr.isRecording || sr.frameChan == nil {
 		return
 	}
 
@@ -244,22 +256,39 @@ func (sr *SessionRecorder) AddFrame(data []byte, format string) {
 
 func (sr *SessionRecorder) StopRecording() (string, error) {
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
-
 	if !sr.isRecording {
+		sr.mu.Unlock()
 		return "", fmt.Errorf("not recording")
 	}
+	sr.isRecording = false
+	frameChan := sr.frameChan
+	doneChan := sr.doneChan
+	sr.frameChan = nil
+	sr.doneChan = nil
+	sr.mu.Unlock()
 
-	close(sr.frameChan)
-	<-sr.doneChan
+	if frameChan != nil {
+		close(frameChan)
+	}
+	if doneChan != nil {
+		<-doneChan
+	}
 
-	if len(sr.frames) == 0 {
+	sr.mu.Lock()
+	frames := append([]Frame(nil), sr.frames...)
+	outputDir := sr.outputPath
+	sr.mu.Unlock()
+
+	if len(frames) == 0 {
 		return "", fmt.Errorf("no frames captured")
 	}
 
-	outputFile := filepath.Join(sr.outputPath, fmt.Sprintf("recording_%d.webm", time.Now().Unix()))
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return "", fmt.Errorf("create recording dir: %w", err)
+	}
+	outputFile := filepath.Join(outputDir, fmt.Sprintf("recording_%d.webm", time.Now().Unix()))
 
-	if err := sr.saveAsWebM(outputFile); err != nil {
+	if err := sr.saveFramesAsWebM(frames, outputFile); err != nil {
 		return "", fmt.Errorf("failed to save recording: %w", err)
 	}
 
@@ -267,7 +296,14 @@ func (sr *SessionRecorder) StopRecording() (string, error) {
 }
 
 func (sr *SessionRecorder) saveAsWebM(outputPath string) error {
-	if len(sr.frames) == 0 {
+	sr.mu.Lock()
+	frames := append([]Frame(nil), sr.frames...)
+	sr.mu.Unlock()
+	return sr.saveFramesAsWebM(frames, outputPath)
+}
+
+func (sr *SessionRecorder) saveFramesAsWebM(frames []Frame, outputPath string) error {
+	if len(frames) == 0 {
 		return fmt.Errorf("no frames to save")
 	}
 
@@ -276,13 +312,13 @@ func (sr *SessionRecorder) saveAsWebM(outputPath string) error {
 		return fmt.Errorf("ffmpeg not found, required for recording: %w", err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "browser-recording")
+	tmpDir, err := os.MkdirTemp("", "browser-recording-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	for i, frame := range sr.frames {
+	for i, frame := range frames {
 		framePath := filepath.Join(tmpDir, fmt.Sprintf("frame_%06d.png", i))
 		if err := os.WriteFile(framePath, frame.Data, 0644); err != nil {
 			return err

@@ -22,9 +22,17 @@ type EditOperations interface {
 // DefaultEditOperations uses the local filesystem.
 type DefaultEditOperations struct{}
 
+func writeFilePreserveMode(path string, content []byte) error {
+	mode := os.FileMode(0644)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+	return os.WriteFile(path, content, mode)
+}
+
 func (d DefaultEditOperations) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 func (d DefaultEditOperations) WriteFile(path string, content []byte) error {
-	return os.WriteFile(path, content, 0644)
+	return writeFilePreserveMode(path, content)
 }
 func (d DefaultEditOperations) Access(path string) error {
 	_, err := os.Stat(path)
@@ -332,6 +340,9 @@ func (m *editMatcher) find() bool {
 	}
 	for _, s := range strategies {
 		if s() {
+			if m.matchedStr == "" {
+				continue
+			}
 			// Verify matched string is unique in content
 			if !m.replaceAll && strings.Count(m.content, m.matchedStr) > 1 {
 				continue
@@ -365,24 +376,45 @@ func (m *editMatcher) lineTrimmed() bool {
 func (m *editMatcher) blockAnchor() bool {
 	cl := strings.Split(m.content, "\n")
 	fl := strings.Split(m.old, "\n")
-	if len(fl) < 3 {
-		return false
-	}
 	if len(fl) > 0 && fl[len(fl)-1] == "" {
 		fl = fl[:len(fl)-1]
 	}
+	if len(fl) < 3 {
+		return false
+	}
 	first, last := strings.TrimSpace(fl[0]), strings.TrimSpace(fl[len(fl)-1])
+	if first == "" || last == "" {
+		return false
+	}
+	var candidate string
+	matches := 0
 	for i := 0; i <= len(cl)-len(fl); i++ {
 		if strings.TrimSpace(cl[i]) != first {
-			continue
-		}
-		if i+len(fl)-1 >= len(cl) {
 			continue
 		}
 		if strings.TrimSpace(cl[i+len(fl)-1]) != last {
 			continue
 		}
-		m.matchedStr = strings.Join(cl[i:i+len(fl)], "\n")
+		// Require at least half of interior lines to match so unrelated blocks
+		// sharing the same opening/closing tokens (e.g. braces) are not replaced.
+		interior := len(fl) - 2
+		interiorMatches := 0
+		for j := 1; j < len(fl)-1; j++ {
+			if strings.TrimSpace(cl[i+j]) == strings.TrimSpace(fl[j]) {
+				interiorMatches++
+			}
+		}
+		if interior > 0 && interiorMatches*2 < interior {
+			continue
+		}
+		candidate = strings.Join(cl[i:i+len(fl)], "\n")
+		matches++
+		if matches > 1 {
+			return false
+		}
+	}
+	if matches == 1 {
+		m.matchedStr = candidate
 		return true
 	}
 	return false
@@ -428,9 +460,11 @@ func (m *editMatcher) contextAware() bool {
 	if len(fl) > 0 && fl[len(fl)-1] == "" {
 		fl = fl[:len(fl)-1]
 	}
-	if len(fl) < 2 {
+	if len(fl) < 3 {
 		return false
 	}
+	var candidate string
+	matches := 0
 	for i := 0; i <= len(cl)-len(fl); i++ {
 		match := 0
 		for j := 0; j < len(fl); j++ {
@@ -438,10 +472,17 @@ func (m *editMatcher) contextAware() bool {
 				match++
 			}
 		}
-		if float64(match) >= float64(len(fl))*0.5 {
-			m.matchedStr = strings.Join(cl[i:i+len(fl)], "\n")
-			return true
+		if float64(match) >= float64(len(fl))*0.75 {
+			candidate = strings.Join(cl[i:i+len(fl)], "\n")
+			matches++
+			if matches > 1 {
+				return false
+			}
 		}
+	}
+	if matches == 1 {
+		m.matchedStr = candidate
+		return true
 	}
 	return false
 }

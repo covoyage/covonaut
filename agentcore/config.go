@@ -87,6 +87,7 @@ type CompactionConfig struct {
 	CompressionThreshold  float64       // compress when usage exceeds this fraction of contextWindow; default = 0.75
 	AutoCompactTokenLimit int64         // absolute token threshold (overrides CompressionThreshold when > 0); default = 0
 	AntiThrashEnabled     bool          // skip compaction if recent savings < 10%; default = true
+	antiThrashSet         bool          // tracks whether WithAntiThrash was explicitly called
 	CompressionModel      string        // optional: separate model for summarization (cheaper/faster)
 	CompressionProvider   Provider      // optional: provider for compression model
 	CompressionBaseURL    string        // optional: base URL for compression model
@@ -325,7 +326,10 @@ func WithCompressionThreshold(ratio float64) ConfigOption {
 
 // WithAntiThrash enables/disables anti-thrashing protection.
 func WithAntiThrash(enabled bool) ConfigOption {
-	return func(c *Config) { c.AntiThrashEnabled = enabled }
+	return func(c *Config) {
+		c.AntiThrashEnabled = enabled
+		c.antiThrashSet = true
+	}
 }
 
 // WithCompressionModel sets a separate model for context compression.

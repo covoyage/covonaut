@@ -92,6 +92,22 @@ func TestEventBus_DrainAfterClose_NoPanic(t *testing.T) {
 	}
 }
 
+func TestEventBus_DrainAndCloseInsideHandlerDoNotDeadlock(t *testing.T) {
+	eb := NewEventBus()
+	done := make(chan struct{})
+	eb.On(EventAgentStart, func(Event) {
+		eb.Drain()
+		eb.Close()
+		close(done)
+	})
+	eb.Emit(&AgentStartEvent{baseEvent: newBase(EventAgentStart)})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Drain/Close inside handler deadlocked")
+	}
+}
+
 // TestEventBus_HandlerPanicDoesNotKillDispatch verifies #2: a panicking
 // handler is recovered, logged to stderr, and does NOT take down the
 // dispatch goroutine. Subsequent events must still be delivered to other

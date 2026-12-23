@@ -49,16 +49,35 @@ func (c *TerminalToolConfig) setDefaults() {
 // calls: working directory, exported variables, and background jobs survive
 // between terminal_send invocations, unlike per-call bash execution.
 type terminalRegistry struct {
-	mu   sync.Mutex
-	cfg  TerminalToolConfig
-	sess map[string]*terminalSession
-	next int
+	mu         sync.Mutex
+	cfg        TerminalToolConfig
+	workingDir string
+	sess       map[string]*terminalSession
+	next       int
 }
 
 func newTerminalRegistry(cfg *TerminalToolConfig) *terminalRegistry {
+	return newTerminalRegistryWithDir(cfg, "")
+}
+
+func newTerminalRegistryWithDir(cfg *TerminalToolConfig, workingDir string) *terminalRegistry {
 	c := *cfg
 	c.setDefaults()
-	return &terminalRegistry{cfg: c, sess: make(map[string]*terminalSession)}
+	return &terminalRegistry{cfg: c, workingDir: workingDir, sess: make(map[string]*terminalSession)}
+}
+
+func (r *terminalRegistry) CloseAll() {
+	r.mu.Lock()
+	sessions := make([]*terminalSession, 0, len(r.sess))
+	for id, s := range r.sess {
+		sessions = append(sessions, s)
+		delete(r.sess, id)
+	}
+	r.mu.Unlock()
+
+	for _, s := range sessions {
+		s.terminate(true)
+	}
 }
 
 // terminalSession is one interactive shell attached to a PTY.
@@ -79,6 +98,16 @@ type terminalSession struct {
 	closed bool          // close requested
 }
 
+// trimLeadingUTF8Continuation skips stray continuation bytes after cutting
+// the front of a byte buffer so decoded strings remain UTF-8-aligned.
+func trimLeadingUTF8Continuation(b []byte) []byte {
+	i := 0
+	for i < len(b) && (b[i]&0xc0) == 0x80 {
+		i++
+	}
+	return b[i:]
+}
+
 // reader pumps PTY output into the session buffers until the PTY closes.
 func (s *terminalSession) reader(historyCap int) {
 	buf := make([]byte, 4096)
@@ -88,11 +117,11 @@ func (s *terminalSession) reader(historyCap int) {
 			s.mu.Lock()
 			s.history = append(s.history, buf[:n]...)
 			if len(s.history) > historyCap {
-				s.history = s.history[len(s.history)-historyCap:]
+				s.history = trimLeadingUTF8Continuation(s.history[len(s.history)-historyCap:])
 			}
 			s.pending = append(s.pending, buf[:n]...)
 			if len(s.pending) > historyCap {
-				s.pending = s.pending[len(s.pending)-historyCap:]
+				s.pending = trimLeadingUTF8Continuation(s.pending[len(s.pending)-historyCap:])
 			}
 			s.mu.Unlock()
 			// Non-blocking notify: at most one pending token per reader.
@@ -136,16 +165,44 @@ func (s *terminalSession) snapshot() (out string, status string, exitErr error) 
 	return out, status, exitErr
 }
 
-// drainWait blocks until new output arrives, the session exits, or the
-// timeout elapses; it returns false on timeout.
-func (s *terminalSession) drainWait(timeout time.Duration) bool {
+// drainWait blocks until new output arrives, the session exits, ctx is done,
+// or the timeout elapses; it returns false on timeout or cancellation.
+func (s *terminalSession) drainWait(ctx context.Context, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-s.notify:
 		return true
 	case <-s.done:
 		return true
-	case <-time.After(timeout):
+	case <-ctx.Done():
 		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (s *terminalSession) terminate(force bool) {
+	s.mu.Lock()
+	s.closed = true
+	exited := s.exited
+	s.mu.Unlock()
+
+	if s.tty != nil {
+		_ = s.tty.Close()
+	}
+	if exited {
+		return
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+	case <-timer.C:
+		if force && s.cmd != nil && s.cmd.Process != nil {
+			_ = terminateProcessTree(s.cmd.Process.Pid)
+			<-s.done
+		}
 	}
 }
 
@@ -238,6 +295,9 @@ func (r *terminalRegistry) openTool(ctx context.Context, args json.RawMessage) (
 	// session running and persists exported variables and the cwd.
 	shell := r.shellCommand()
 	cmd := exec.Command(shell)
+	if r.workingDir != "" {
+		cmd.Dir = r.workingDir
+	}
 	tty, err := pty.Start(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("start pty: %w", err)
@@ -257,11 +317,17 @@ func (r *terminalRegistry) openTool(ctx context.Context, args json.RawMessage) (
 	if params.Command != "" {
 		s.waitQuiet(5 * time.Second)
 		if _, err := tty.WriteString(params.Command + "\n"); err != nil {
+			s.terminate(true)
 			return nil, fmt.Errorf("write initial command: %w", err)
 		}
 	}
 
 	r.mu.Lock()
+	if len(r.sess) >= r.cfg.MaxSessions {
+		r.mu.Unlock()
+		s.terminate(true)
+		return nil, fmt.Errorf("session limit reached (%d); close a session first", r.cfg.MaxSessions)
+	}
 	r.sess[id] = s
 	r.mu.Unlock()
 
@@ -331,9 +397,17 @@ func (r *terminalRegistry) readTool(ctx context.Context, args json.RawMessage) (
 	if !s.hasPending() {
 		timeout := r.cfg.DefaultReadTimeout
 		if params.TimeoutSeconds > 0 {
-			timeout = time.Duration(params.TimeoutSeconds * float64(time.Second))
+			const maxReadTimeoutSeconds = 300
+			secs := params.TimeoutSeconds
+			if secs > maxReadTimeoutSeconds {
+				secs = maxReadTimeoutSeconds
+			}
+			timeout = time.Duration(secs * float64(time.Second))
 		}
-		s.drainWait(timeout)
+		s.drainWait(ctx, timeout)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	out, status, exitErr := s.snapshot()
@@ -395,22 +469,7 @@ func (r *terminalRegistry) closeTool(ctx context.Context, args json.RawMessage) 
 		return nil, err
 	}
 
-	if s.alive() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		// Closing the PTY master sends SIGHUP to the foreground group. If
-		// the shell ignores it (or force is requested), kill outright.
-		_ = s.tty.Close()
-		select {
-		case <-s.done:
-		case <-time.After(2 * time.Second):
-			if params.Force {
-				_ = s.cmd.Process.Kill()
-				<-s.done
-			}
-		}
-	}
+	s.terminate(params.Force)
 
 	_, status, exitErr := s.snapshot()
 	r.mu.Lock()

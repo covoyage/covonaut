@@ -99,6 +99,9 @@ func NewViewTool(cwd string, cfg *ViewToolConfig) *agentcore.Tool {
 			entries := 0
 			var walk func(path string, prefix string, depth int) error
 			walk = func(path string, prefix string, depth int) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if depth > maxDepth {
 					return nil
 				}
@@ -120,6 +123,9 @@ func NewViewTool(cwd string, cfg *ViewToolConfig) *agentcore.Tool {
 				})
 
 				for i, entry := range entriesList {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if entries >= cfg.MaxEntries {
 						return fmt.Errorf("max_entries_reached")
 					}
@@ -145,7 +151,7 @@ func NewViewTool(cwd string, cfg *ViewToolConfig) *agentcore.Tool {
 							nextPrefix += "│   "
 						}
 						if err := walk(filepath.Join(path, entry.Name()), nextPrefix, depth+1); err != nil {
-							if err.Error() == "max_entries_reached" {
+							if err.Error() == "max_entries_reached" || ctx.Err() != nil {
 								return err
 							}
 						}

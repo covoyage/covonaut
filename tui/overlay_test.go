@@ -412,8 +412,8 @@ func TestComposeOverlaysTornViewport(t *testing.T) {
 	ov := &Overlay{
 		Anchor:   AnchorCenter,
 		PercentX: 50, PercentY: 50,
-		Width:  OverlaySize{Value: 20, Percent: true},
-		Height: OverlaySize{Value: 50, Percent: true},
+		Width:   OverlaySize{Value: 20, Percent: true},
+		Height:  OverlaySize{Value: 50, Percent: true},
 		Content: &lineComp{lines: []string{"AA", "BB"}},
 	}
 	out := composeOverlays(base, []*Overlay{ov}, 0, 0)

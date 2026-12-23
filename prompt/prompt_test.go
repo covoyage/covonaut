@@ -136,3 +136,21 @@ func TestRenderMessages(t *testing.T) {
 		t.Errorf("got content %q", msgs[0].Content)
 	}
 }
+
+func TestRenderSinglePassAndTrimmedPlaceholders(t *testing.T) {
+	tmpl := New("{{ a }} + {{b}}")
+	got, err := tmpl.Render(map[string]string{
+		"a": "{{b}}",
+		"b": "SECRET",
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if got != "{{b}} + SECRET" {
+		t.Fatalf("Render double-expanded or failed trimmed placeholder: got %q", got)
+	}
+	formatted := Format("{{ a }} + {{ b }}", map[string]string{"a": "{{ b }}", "b": "SECRET"})
+	if formatted != "{{ b }} + SECRET" {
+		t.Fatalf("Format got %q, want %q", formatted, "{{ b }} + SECRET")
+	}
+}

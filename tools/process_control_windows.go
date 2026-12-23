@@ -36,3 +36,12 @@ func terminateProcessTree(pid int) error {
 	}
 	return nil
 }
+
+func isOwnedByCurrentUser(info os.FileInfo) bool {
+	return info != nil
+}
+
+func isAgentBrowserProcess(_ int) bool {
+	// Conservatively refuse to kill arbitrary PIDs without command verification on Windows.
+	return false
+}

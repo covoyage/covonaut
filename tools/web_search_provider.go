@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"context"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,7 +60,7 @@ func readWebSearchEnv(cfg *WebSearchToolConfig) webSearchEnv {
 		env.InjectedGemini = strings.TrimSpace(cfg.GeminiAPIKey)
 		env.ChatProvider = strings.ToLower(strings.TrimSpace(cfg.ChatProviderName))
 	}
-	env.GeminiKey = firstNonEmpty(env.InjectedGemini, os.Getenv("GEMINI_API_KEY"), os.Getenv("GOOGLE_API_KEY"), os.Getenv("API_KEY"))
+	env.GeminiKey = firstNonEmpty(env.InjectedGemini, os.Getenv("GEMINI_API_KEY"), os.Getenv("GOOGLE_API_KEY"))
 	return env
 }
 
@@ -202,18 +204,22 @@ func macosSearchRegion() string {
 }
 
 func searchWithProvider(client *http.Client, provider searchProviderID, query string, count int, cfg *WebSearchToolConfig) ([]SearchResult, error) {
+	return searchWithProviderContext(context.Background(), client, provider, query, count, cfg)
+}
+
+func searchWithProviderContext(ctx context.Context, client *http.Client, provider searchProviderID, query string, count int, cfg *WebSearchToolConfig) ([]SearchResult, error) {
 	env := readWebSearchEnv(cfg)
 	switch provider {
 	case providerSerpAPI:
-		return searchSerpAPI(client, query, count, env.SerpAPIKey)
+		return searchSerpAPI(ctx, client, query, count, env.SerpAPIKey)
 	case providerBrave:
-		return searchBrave(client, query, count, env.BraveKey)
+		return searchBrave(ctx, client, query, count, env.BraveKey)
 	case providerTavily:
-		return searchTavily(client, query, count, env.TavilyKey)
+		return searchTavily(ctx, client, query, count, env.TavilyKey)
 	case providerSearXNG:
-		return searchSearXNG(client, query, count, env.SearXNGURL)
+		return searchSearXNG(ctx, client, query, count, env.SearXNGURL)
 	case providerGemini:
-		return searchGeminiGrounding(client, query, count, env.GeminiKey, cfg)
+		return searchGeminiGrounding(ctx, client, query, count, env.GeminiKey, cfg)
 	case providerGeneric:
 		apiURL := env.APIURL
 		apiKey := env.APIKey
@@ -221,23 +227,33 @@ func searchWithProvider(client *http.Client, provider searchProviderID, query st
 			apiURL = cfg.APIURL
 			apiKey = cfg.APIKey
 		}
-		return searchGenericJSON(client, apiURL, query, count, apiKey)
+		return searchGenericJSON(ctx, client, apiURL, query, count, apiKey)
 	case providerDuckDuckGo:
-		return searchDuckDuckGo(client, query, count)
+		return searchDuckDuckGo(ctx, client, query, count)
 	case providerBing:
-		return searchBingRSS(client, query, count)
+		return searchBingRSS(ctx, client, query, count)
 	default:
 		return nil, fmt.Errorf("unknown search provider %q", provider)
 	}
 }
 
 func searchWithFallbackChain(client *http.Client, query string, count int, cfg *WebSearchToolConfig) (string, []SearchResult, error) {
+	return searchWithFallbackChainContext(context.Background(), client, query, count, cfg)
+}
+
+func searchWithFallbackChainContext(ctx context.Context, client *http.Client, query string, count int, cfg *WebSearchToolConfig) (string, []SearchResult, error) {
 	order := resolveSearchProviderOrder(cfg)
 	var errors []string
 	for _, provider := range order {
-		results, err := searchWithProvider(client, provider, query, count, cfg)
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		results, err := searchWithProviderContext(ctx, client, provider, query, count, cfg)
 		if err == nil && len(results) > 0 {
 			return string(provider), results, nil
+		}
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
 		}
 		if err != nil {
 			errors = append(errors, fmt.Sprintf("%s: %v", provider, err))
@@ -249,5 +265,8 @@ func searchWithFallbackChain(client *http.Client, query string, count int, cfg *
 }
 
 func newSearchHTTPClient() *http.Client {
-	return &http.Client{Timeout: 20 * time.Second}
+	return &http.Client{
+		Timeout:       20 * time.Second,
+		CheckRedirect: util.StripAuthOnCrossHostRedirect,
+	}
 }

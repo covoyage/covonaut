@@ -150,7 +150,11 @@ func (s *SurfaceStore) ClientDataModel() ClientDataModelPayload {
 func childRefs(c Component, cat *Catalog) []string {
 	var refs []string
 
-	def, known := cat.Components[c.Type]
+	var def ComponentDef
+	var known bool
+	if cat != nil {
+		def, known = cat.Components[c.Type]
+	}
 	singleFields := []string{"child"}
 	listFields := []string{"children"}
 	nestedFields := map[string]string{}

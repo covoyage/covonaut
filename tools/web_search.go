@@ -34,11 +34,17 @@ type chainedWebSearchOperations struct {
 	cfg *WebSearchToolConfig
 }
 
+const maxSearchResponseBytes = 4 * 1024 * 1024
+
 func (c chainedWebSearchOperations) Search(query string, count int) ([]SearchResult, error) {
+	return c.SearchContext(context.Background(), query, count)
+}
+
+func (c chainedWebSearchOperations) SearchContext(ctx context.Context, query string, count int) ([]SearchResult, error) {
 	if count <= 0 {
 		count = 10
 	}
-	_, results, err := searchWithFallbackChain(newSearchHTTPClient(), query, count, c.cfg)
+	_, results, err := searchWithFallbackChainContext(ctx, newSearchHTTPClient(), query, count, c.cfg)
 	return results, err
 }
 
@@ -55,7 +61,7 @@ type WebSearchToolConfig struct {
 	ChatProviderName string
 }
 
-func searchSerpAPI(client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
+func searchSerpAPI(ctx context.Context, client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
 	endpoint := "https://serpapi.com/search.json"
 	q := url.Values{}
 	q.Set("q", query)
@@ -72,7 +78,7 @@ func searchSerpAPI(client *http.Client, query string, count int, apiKey string) 
 			Snippet string `json:"snippet"`
 		} `json:"organic_results"`
 	}
-	if err := getJSON(client, endpoint+"?"+q.Encode(), nil, &resp); err != nil {
+	if err := getJSON(ctx, client, endpoint+"?"+q.Encode(), nil, &resp); err != nil {
 		return nil, err
 	}
 	results := make([]SearchResult, 0, len(resp.Organic))
@@ -82,7 +88,7 @@ func searchSerpAPI(client *http.Client, query string, count int, apiKey string) 
 	return limitResults(results, count), nil
 }
 
-func searchBrave(client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
+func searchBrave(ctx context.Context, client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
 	endpoint := "https://api.search.brave.com/res/v1/web/search"
 	q := url.Values{}
 	q.Set("q", query)
@@ -103,7 +109,7 @@ func searchBrave(client *http.Client, query string, count int, apiKey string) ([
 			} `json:"results"`
 		} `json:"web"`
 	}
-	if err := getJSON(client, endpoint+"?"+q.Encode(), headers, &resp); err != nil {
+	if err := getJSON(ctx, client, endpoint+"?"+q.Encode(), headers, &resp); err != nil {
 		return nil, err
 	}
 	results := make([]SearchResult, 0, len(resp.Web.Results))
@@ -113,7 +119,7 @@ func searchBrave(client *http.Client, query string, count int, apiKey string) ([
 	return limitResults(results, count), nil
 }
 
-func searchTavily(client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
+func searchTavily(ctx context.Context, client *http.Client, query string, count int, apiKey string) ([]SearchResult, error) {
 	body := map[string]any{
 		"api_key":        apiKey,
 		"query":          query,
@@ -122,7 +128,7 @@ func searchTavily(client *http.Client, query string, count int, apiKey string) (
 		"include_answer": false,
 	}
 	data, _ := json.Marshal(body)
-	req, err := http.NewRequest(http.MethodPost, "https://api.tavily.com/search", strings.NewReader(string(data)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.tavily.com/search", strings.NewReader(string(data)))
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +150,7 @@ func searchTavily(client *http.Client, query string, count int, apiKey string) (
 	return limitResults(results, count), nil
 }
 
-func searchSearXNG(client *http.Client, query string, count int, baseURL string) ([]SearchResult, error) {
+func searchSearXNG(ctx context.Context, client *http.Client, query string, count int, baseURL string) ([]SearchResult, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + "/search"
 	q := url.Values{}
 	q.Set("q", query)
@@ -158,7 +164,7 @@ func searchSearXNG(client *http.Client, query string, count int, baseURL string)
 			Content string `json:"content"`
 		} `json:"results"`
 	}
-	if err := getJSON(client, endpoint+"?"+q.Encode(), nil, &resp); err != nil {
+	if err := getJSON(ctx, client, endpoint+"?"+q.Encode(), nil, &resp); err != nil {
 		return nil, err
 	}
 	results := make([]SearchResult, 0, len(resp.Results))
@@ -168,7 +174,7 @@ func searchSearXNG(client *http.Client, query string, count int, baseURL string)
 	return limitResults(results, count), nil
 }
 
-func searchGenericJSON(client *http.Client, apiURL, query string, count int, apiKey string) ([]SearchResult, error) {
+func searchGenericJSON(ctx context.Context, client *http.Client, apiURL, query string, count int, apiKey string) ([]SearchResult, error) {
 	q := url.Values{}
 	q.Set("q", query)
 	q.Set("query", query)
@@ -187,7 +193,7 @@ func searchGenericJSON(client *http.Client, apiURL, query string, count int, api
 	if strings.Contains(apiURL, "?") {
 		sep = "&"
 	}
-	if err := getJSON(client, apiURL+sep+q.Encode(), headers, &resp); err != nil {
+	if err := getJSON(ctx, client, apiURL+sep+q.Encode(), headers, &resp); err != nil {
 		return nil, err
 	}
 	if len(resp.Results) > 0 {
@@ -196,14 +202,14 @@ func searchGenericJSON(client *http.Client, apiURL, query string, count int, api
 	return limitResults(resp.Items, count), nil
 }
 
-func searchBingRSS(client *http.Client, query string, count int) ([]SearchResult, error) {
+func searchBingRSS(ctx context.Context, client *http.Client, query string, count int) ([]SearchResult, error) {
 	q := url.Values{}
 	q.Set("q", query)
 	q.Set("format", "rss")
 	_, market := searchLocale()
 	q.Set("mkt", envOrDefault("WEB_SEARCH_MARKET", market))
 
-	req, err := http.NewRequest(http.MethodGet, "https://www.bing.com/search?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.bing.com/search?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +227,7 @@ func searchBingRSS(client *http.Client, query string, count int) ([]SearchResult
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("default search returned HTTP %d", resp.StatusCode)
 	}
-	return parseBingRSSResults(resp.Body, count)
+	return parseBingRSSResults(io.LimitReader(resp.Body, maxSearchResponseBytes), count)
 }
 
 func parseBingRSSResults(source io.Reader, count int) ([]SearchResult, error) {
@@ -258,8 +264,8 @@ func cleanSearchText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func getJSON(client *http.Client, rawURL string, headers map[string]string, target any) error {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+func getJSON(ctx context.Context, client *http.Client, rawURL string, headers map[string]string, target any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
@@ -278,7 +284,7 @@ func doJSONRequest(client *http.Client, req *http.Request, target any) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("search backend returned HTTP %d", resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(target)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxSearchResponseBytes)).Decode(target)
 }
 
 func limitResults(results []SearchResult, count int) []SearchResult {
@@ -368,7 +374,11 @@ func NewWebSearchTool(cfg *WebSearchToolConfig) *agentcore.Tool {
 				err      error
 			)
 			if chain, ok := cfg.Operations.(chainedWebSearchOperations); ok {
-				provider, results, err = searchWithFallbackChain(newSearchHTTPClient(), input.Query, count, chain.cfg)
+				provider, results, err = searchWithFallbackChainContext(ctx, newSearchHTTPClient(), input.Query, count, chain.cfg)
+			} else if ctxOps, ok := cfg.Operations.(interface {
+				SearchContext(ctx context.Context, query string, count int) ([]SearchResult, error)
+			}); ok {
+				results, err = ctxOps.SearchContext(ctx, input.Query, count)
 			} else {
 				results, err = cfg.Operations.Search(input.Query, count)
 			}

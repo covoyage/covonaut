@@ -17,13 +17,16 @@ type toolLoader func(context.Context) ([]*agentcore.Tool, error)
 func refreshExtensionTools(
 	ctx context.Context,
 	mu *sync.Mutex,
-	agent *agentcore.Agent,
+	agentPtr **agentcore.Agent,
 	extensionName string,
 	transport string,
 	current *[]*agentcore.Tool,
 	currentNames *[]string,
 	load toolLoader,
 ) error {
+	mu.Lock()
+	agent := *agentPtr
+	mu.Unlock()
 	if agent == nil {
 		return nil
 	}
@@ -31,8 +34,15 @@ func refreshExtensionTools(
 	if err != nil {
 		return err
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	mu.Lock()
 	defer mu.Unlock()
+	agent = *agentPtr
+	if agent == nil {
+		return nil
+	}
 	oldNames := append([]string(nil), (*currentNames)...)
 	if len(*currentNames) > 0 {
 		agent.UnregisterTools((*currentNames)...)
@@ -54,14 +64,14 @@ func (e *StdioExtension) refreshTools(ctx context.Context) error {
 	if e.client == nil {
 		return nil
 	}
-	return refreshExtensionTools(ctx, &e.refreshMu, e.agent, e.name, "stdio", &e.tools, &e.toolNames, e.client.AgentTools)
+	return refreshExtensionTools(ctx, &e.refreshMu, &e.agent, e.name, "stdio", &e.tools, &e.toolNames, e.client.AgentTools)
 }
 
 func (e *StdioExtension) scheduleRefresh() {
 	if e.client == nil {
 		return
 	}
-	scheduleRefresh(context.Background(), &e.refreshScheduleMu, &e.refreshInFlight, &e.refreshPending, func(ctx context.Context) error {
+	scheduleRefresh(e.client.bgCtx, &e.refreshScheduleMu, &e.refreshInFlight, &e.refreshPending, func(ctx context.Context) error {
 		return e.refreshTools(ctx)
 	}, func(event RefreshEvent) {
 		e.emitRefreshEvent(event)
@@ -74,7 +84,7 @@ func (e *HTTPExtension) refreshTools(ctx context.Context) error {
 	if e.client == nil {
 		return nil
 	}
-	return refreshExtensionTools(ctx, &e.refreshMu, e.agent, e.name, "http", &e.tools, &e.toolNames, e.client.AgentTools)
+	return refreshExtensionTools(ctx, &e.refreshMu, &e.agent, e.name, "http", &e.tools, &e.toolNames, e.client.AgentTools)
 }
 
 func (e *HTTPExtension) scheduleRefresh() {
@@ -169,14 +179,20 @@ func emitRefreshEvent(emit func(RefreshEvent), extensionName, transport, phase, 
 }
 
 func (e *StdioExtension) emitRefreshEvent(event RefreshEvent) {
-	if e.agent != nil {
-		e.agent.EmitEvent(event)
+	e.refreshMu.Lock()
+	agent := e.agent
+	e.refreshMu.Unlock()
+	if agent != nil {
+		agent.EmitEvent(event)
 	}
 }
 
 func (e *HTTPExtension) emitRefreshEvent(event RefreshEvent) {
-	if e.agent != nil {
-		e.agent.EmitEvent(event)
+	e.refreshMu.Lock()
+	agent := e.agent
+	e.refreshMu.Unlock()
+	if agent != nil {
+		agent.EmitEvent(event)
 	}
 }
 

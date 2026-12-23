@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -32,6 +33,10 @@ var irrecoverableDeleteNames = map[string]bool{
 // (rm / unlink / rmdir / Remove-Item) and moves the literal targets to trash.
 // Compound commands, dynamic paths, and unknown syntax fall through.
 func maybeTrashShellCommand(command, cwd string) error {
+	return maybeTrashShellCommandContext(context.Background(), command, cwd)
+}
+
+func maybeTrashShellCommandContext(ctx context.Context, command, cwd string) error {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
 		return errNotRecoverableDelete
@@ -48,7 +53,7 @@ func maybeTrashShellCommand(command, cwd string) error {
 		return errNotRecoverableDelete
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Args) == 0 {
+	if !ok || len(call.Args) == 0 || len(call.Assigns) > 0 {
 		return errNotRecoverableDelete
 	}
 
@@ -95,7 +100,7 @@ func maybeTrashShellCommand(command, cwd string) error {
 		return fmt.Errorf("path not found: %s", strings.Join(missing, ", "))
 	}
 	for _, path := range resolved {
-		if err := TrashPath(path); err != nil {
+		if err := TrashPathContext(ctx, path); err != nil {
 			return err
 		}
 	}

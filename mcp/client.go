@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -47,10 +49,14 @@ type Client struct {
 
 	writeMu sync.Mutex
 	mu      sync.Mutex
+	gen     uint64
 	pending map[string]chan rpcResponse
 	closed  bool
 	closeCh chan struct{}
 	readErr error
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 
 	nextID            atomic.Int64
 	errBuf            bytes.Buffer
@@ -60,13 +66,24 @@ type Client struct {
 	hooksMu           sync.RWMutex
 	notificationHooks []func(context.Context, string, json.RawMessage) error
 
+	notifyMu    sync.Mutex
+	notifyCond  *sync.Cond
+	notifyQueue []queuedNotification
+
 	reconnectMu      sync.Mutex
 	reconnectBackoff time.Duration
+}
+
+type queuedNotification struct {
+	line      string
+	methodRaw json.RawMessage
 }
 
 const (
 	maxReconnectBackoff   = 30 * time.Second
 	initialReconnectDelay = 500 * time.Millisecond
+	maxReconnectAttempts  = 3
+	maxNotifyQueueSize    = 1024
 )
 
 type rpcResponse struct {
@@ -160,8 +177,10 @@ func NewStdioExtension(ctx context.Context, cfg StdioConfig) (*StdioExtension, e
 
 func (e *StdioExtension) Name() string { return e.name }
 func (e *StdioExtension) Init(ctx context.Context, agent *agentcore.Agent) error {
+	e.refreshMu.Lock()
 	e.agent = agent
 	e.toolNames = toolNames(e.tools)
+	e.refreshMu.Unlock()
 	if e.client != nil {
 		e.client.SetEventSink(agent.EmitEvent)
 		e.client.AddNotificationHook(func(ctx context.Context, method string, params json.RawMessage) error {
@@ -229,19 +248,25 @@ func NewStdioClient(ctx context.Context, cfg StdioConfig) (*Client, error) {
 		return nil, fmt.Errorf("mcp: start server: %w", err)
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &Client{
 		cfg:       cfg,
 		cmd:       cmd,
 		stdin:     stdin,
 		stdout:    stdout,
 		stderr:    stderr,
+		gen:       1,
 		pending:   make(map[string]chan rpcResponse),
 		closeCh:   make(chan struct{}),
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
 		discovery: newDiscoveryState(cfg.Discovery),
 		capState:  newCapabilityState(),
 	}
-	go c.readLoop()
-	go c.captureStderr()
+	c.notifyCond = sync.NewCond(&c.notifyMu)
+	go c.dispatchNotifications()
+	go c.readLoop(1, stdout)
+	go c.captureStderr(1, stderr)
 	if err := c.initialize(ctx); err != nil {
 		_ = c.Close()
 		return nil, err
@@ -262,7 +287,7 @@ func (c *Client) initialize(ctx context.Context) error {
 		ProtocolVersion string          `json:"protocolVersion"`
 		Capabilities    json.RawMessage `json:"capabilities"`
 	}
-	if err := c.call(ctx, "initialize", params, &result); err != nil {
+	if err := c.callWithReconnect(ctx, "initialize", params, &result, false, 0); err != nil {
 		return err
 	}
 	if result.ProtocolVersion != protocolVersion {
@@ -279,7 +304,8 @@ func (c *Client) initialize(ctx context.Context) error {
 func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 	var out []Tool
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 0; page < maxPaginationPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -292,8 +318,13 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 		if result.NextCursor == "" {
 			return out, nil
 		}
+		if _, dup := seen[result.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp tools/list: repeated pagination cursor %q", result.NextCursor)
+		}
+		seen[result.NextCursor] = struct{}{}
 		cursor = result.NextCursor
 	}
+	return nil, fmt.Errorf("mcp tools/list: pagination exceeded %d pages", maxPaginationPages)
 }
 
 func (c *Client) CallTool(ctx context.Context, name string, arguments map[string]any) (*ToolResult, error) {
@@ -321,19 +352,45 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.gen++
 	close(c.closeCh)
+	if c.bgCancel != nil {
+		c.bgCancel()
+	}
+	cmd := c.cmd
+	stdin := c.stdin
+	stdout := c.stdout
+	stderr := c.stderr
+	c.stdin = nil
+	c.stdout = nil
+	c.stderr = nil
 	for id, ch := range c.pending {
 		delete(c.pending, id)
 		close(ch)
 	}
 	c.mu.Unlock()
 
-	if c.stdin != nil {
-		_ = c.stdin.Close()
+	if c.notifyCond != nil {
+		c.notifyMu.Lock()
+		c.notifyCond.Broadcast()
+		c.notifyMu.Unlock()
+	}
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if stdout != nil {
+		_ = stdout.Close()
+	}
+	if stderr != nil {
+		_ = stderr.Close()
+	}
+	if cmd == nil || cmd.Process == nil {
+		return nil
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- c.cmd.Wait()
+		done <- cmd.Wait()
 	}()
 	select {
 	case err := <-done:
@@ -341,7 +398,7 @@ func (c *Client) Close() error {
 			return err
 		}
 	case <-time.After(2 * time.Second):
-		_ = c.cmd.Process.Kill()
+		_ = cmd.Process.Kill()
 		<-done
 	}
 	return nil
@@ -355,12 +412,17 @@ func (c *Client) qualifyToolName(name string) string {
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	return c.callWithReconnect(ctx, method, params, out, true, 0)
+}
+
+func (c *Client) callWithReconnect(ctx context.Context, method string, params any, out any, allowReconnect bool, attempt int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	callCtx := ctx
 	if c.cfg.RequestTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.cfg.RequestTimeout)
+		callCtx, cancel = context.WithTimeout(ctx, c.cfg.RequestTimeout)
 		defer cancel()
 	}
 	id := strconv.FormatInt(c.nextID.Add(1), 10)
@@ -387,9 +449,9 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		msg["params"] = params
 	}
 	if err := c.writeMessage(msg); err != nil {
-		// Connection may be dead — attempt reconnection
-		if errors.Is(err, errClientClosed) && c.tryReconnect(ctx) {
-			return c.call(ctx, method, params, out)
+		// Connection may be dead — attempt bounded reconnection.
+		if allowReconnect && attempt < maxReconnectAttempts && isConnectionBrokenError(err) && c.tryReconnect(ctx) {
+			return c.callWithReconnect(ctx, method, params, out, true, attempt+1)
 		}
 		return err
 	}
@@ -398,8 +460,8 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	case resp, ok := <-ch:
 		if !ok {
 			err := c.connectionError()
-			if c.tryReconnect(ctx) {
-				return c.call(ctx, method, params, out)
+			if allowReconnect && attempt < maxReconnectAttempts && c.tryReconnect(ctx) {
+				return c.callWithReconnect(ctx, method, params, out, true, attempt+1)
 			}
 			return err
 		}
@@ -413,21 +475,35 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 			return fmt.Errorf("mcp %s decode result: %w", method, err)
 		}
 		return nil
-	case <-ctx.Done():
+	case <-callCtx.Done():
 		if method != "initialize" {
-			_ = c.notify("notifications/cancelled", map[string]any{
-				"requestId": id,
-				"reason":    ctx.Err().Error(),
-			})
+			reason := callCtx.Err().Error()
+			go func() {
+				_ = c.notify("notifications/cancelled", map[string]any{
+					"requestId": id,
+					"reason":    reason,
+				})
+			}()
 		}
-		return ctx.Err()
+		return callCtx.Err()
 	case <-c.closeCh:
 		err := c.connectionError()
-		if c.tryReconnect(ctx) {
-			return c.call(ctx, method, params, out)
+		if allowReconnect && attempt < maxReconnectAttempts && c.tryReconnect(ctx) {
+			return c.callWithReconnect(ctx, method, params, out, true, attempt+1)
 		}
 		return err
 	}
+}
+
+func isConnectionBrokenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errClientClosed) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET)
 }
 
 func (c *Client) notify(method string, params any) error {
@@ -450,18 +526,57 @@ func (c *Client) writeMessage(msg any) error {
 	defer c.writeMu.Unlock()
 	c.mu.Lock()
 	closed := c.closed
+	stdin := c.stdin
 	c.mu.Unlock()
-	if closed {
+	if closed || stdin == nil {
 		return errClientClosed
 	}
-	if _, err := c.stdin.Write(append(data, '\n')); err != nil {
+	if _, err := stdin.Write(append(data, '\n')); err != nil {
 		return fmt.Errorf("mcp write request: %w", err)
 	}
 	return nil
 }
 
-func (c *Client) readLoop() {
-	scanner := bufio.NewScanner(c.stdout)
+func (c *Client) enqueueNotification(line string, methodRaw json.RawMessage) {
+	c.notifyMu.Lock()
+	if len(c.notifyQueue) >= maxNotifyQueueSize {
+		c.notifyMu.Unlock()
+		c.reportAsyncError("notification", "queue_full", fmt.Errorf("dropped server notification: queue full"), true)
+		return
+	}
+	c.notifyQueue = append(c.notifyQueue, queuedNotification{line: line, methodRaw: methodRaw})
+	c.notifyCond.Signal()
+	c.notifyMu.Unlock()
+}
+
+func (c *Client) dispatchNotifications() {
+	for {
+		c.notifyMu.Lock()
+		for len(c.notifyQueue) == 0 {
+			if c.bgCtx.Err() != nil {
+				c.notifyMu.Unlock()
+				return
+			}
+			c.notifyCond.Wait()
+		}
+		item := c.notifyQueue[0]
+		c.notifyQueue[0] = queuedNotification{}
+		c.notifyQueue = c.notifyQueue[1:]
+		if len(c.notifyQueue) == 0 {
+			c.notifyQueue = nil
+		}
+		c.notifyMu.Unlock()
+		if c.bgCtx.Err() != nil {
+			return
+		}
+		if err := c.handleServerMessage(c.bgCtx, item.line, item.methodRaw, nil); err != nil {
+			c.reportAsyncError("notification", "server_message", err, true)
+		}
+	}
+}
+
+func (c *Client) readLoop(gen uint64, stdout io.ReadCloser) {
+	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -476,16 +591,21 @@ func (c *Client) readLoop() {
 		idRaw, ok := raw["id"]
 		if !ok {
 			if hasMethod {
-				if err := c.handleServerMessage(c.stdoutContext(), line, methodRaw, nil); err != nil {
-					c.reportAsyncError("notification", "server_message", err, true)
-				}
+				c.enqueueNotification(line, methodRaw)
 			}
 			continue
 		}
 		if hasMethod {
-			if err := c.handleServerMessage(c.stdoutContext(), line, methodRaw, idRaw); err != nil {
-				c.reportAsyncError("request", "server_message", err, true)
-			}
+			// Dispatch server requests asynchronously so handlers invoking c.call
+			// never block readLoop from delivering RPC responses.
+			lineCopy := line
+			methodCopy := append(json.RawMessage(nil), methodRaw...)
+			idCopy := append(json.RawMessage(nil), idRaw...)
+			go func() {
+				if err := c.handleServerMessage(c.bgCtx, lineCopy, methodCopy, idCopy); err != nil {
+					c.reportAsyncError("request", "server_message", err, true)
+				}
+			}()
 			continue
 		}
 		var id any
@@ -498,6 +618,10 @@ func (c *Client) readLoop() {
 			continue
 		}
 		c.mu.Lock()
+		if c.gen != gen {
+			c.mu.Unlock()
+			return
+		}
 		ch := c.pending[key]
 		if ch != nil {
 			select {
@@ -519,6 +643,10 @@ func (c *Client) readLoop() {
 		err = io.EOF
 	}
 	c.mu.Lock()
+	if c.gen != gen {
+		c.mu.Unlock()
+		return
+	}
 	c.readErr = err
 	for id, ch := range c.pending {
 		delete(c.pending, id)
@@ -531,11 +659,15 @@ func (c *Client) readLoop() {
 	}
 }
 
-func (c *Client) captureStderr() {
-	scanner := bufio.NewScanner(c.stderr)
+func (c *Client) captureStderr(gen uint64, stderr io.ReadCloser) {
+	scanner := bufio.NewScanner(stderr)
 	scanner.Buffer(make([]byte, 16*1024), 1024*1024)
 	for scanner.Scan() {
 		c.mu.Lock()
+		if c.gen != gen {
+			c.mu.Unlock()
+			return
+		}
 		c.appendStderrLine(scanner.Text())
 		c.mu.Unlock()
 	}
@@ -593,6 +725,8 @@ func (c *Client) tryReconnect(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
 		return false
+	case <-c.closeCh:
+		return false
 	case <-timer.C:
 	}
 
@@ -611,29 +745,46 @@ func (c *Client) tryReconnect(ctx context.Context) bool {
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return false
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return false
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		return false
 	}
 
-	// Replace pipes atomically
+	// Replace pipes atomically; abort and kill subprocess if closed concurrently.
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		_ = cmd.Process.Kill()
+		go reapMCPProcess(cmd)
+		return false
+	}
 	oldCmd := c.cmd
 	oldStdin := c.stdin
 	oldStdout := c.stdout
 	oldStderr := c.stderr
+	c.gen++
+	gen := c.gen
 	c.cmd = cmd
 	c.stdin = stdin
 	c.stdout = stdout
 	c.stderr = stderr
 	c.readErr = nil
 	c.errBuf.Reset()
-	// Reset pending map — old requests are cancelled
+	// Reset pending map — old requests are cancelled.
 	for id, ch := range c.pending {
 		delete(c.pending, id)
 		close(ch)
@@ -652,11 +803,11 @@ func (c *Client) tryReconnect(ctx context.Context) bool {
 	}
 	go reapMCPProcess(oldCmd)
 
-	// Start new readers
-	go c.readLoop()
-	go c.captureStderr()
+	// Start new readers bound to this connection generation.
+	go c.readLoop(gen, stdout)
+	go c.captureStderr(gen, stderr)
 
-	// Re-initialize MCP protocol
+	// Re-initialize MCP protocol (allowReconnect=false avoids recursive deadlock).
 	if err := c.initialize(ctx); err != nil {
 		_ = c.Close()
 		return false
@@ -803,10 +954,13 @@ func (c *Client) extensionName() string {
 }
 
 func (e *StdioExtension) emitCapabilitiesEvent(caps ServerCapabilities) {
-	if e.agent == nil {
+	e.refreshMu.Lock()
+	agent := e.agent
+	e.refreshMu.Unlock()
+	if agent == nil {
 		return
 	}
-	e.agent.EmitEvent(CapabilitiesUpdatedEvent{
+	agent.EmitEvent(CapabilitiesUpdatedEvent{
 		At:           time.Now(),
 		Extension:    e.name,
 		Transport:    "stdio",

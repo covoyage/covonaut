@@ -329,13 +329,13 @@ func (s *Server) publicV1AgentCard() V1AgentCard {
 		SupportedInterfaces: []v1AgentInterface{
 			{
 				URL:             card.URL,
-				ProtocolBinding:  "JSONRPC",
-				ProtocolVersion:  a2aProtocolVersion,
+				ProtocolBinding: "JSONRPC",
+				ProtocolVersion: a2aProtocolVersion,
 			},
 			{
 				URL:             card.URL + restPrefix,
-				ProtocolBinding:  "HTTP_JSON",
-				ProtocolVersion:  a2aProtocolVersion,
+				ProtocolBinding: "HTTP+JSON",
+				ProtocolVersion: a2aProtocolVersion,
 			},
 		},
 		Provider:         providerToV1(card.Provider),

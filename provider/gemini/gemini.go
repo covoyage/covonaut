@@ -1,14 +1,16 @@
 package gemini
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -45,7 +47,7 @@ func New(cfg Config) *Provider {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+		client = util.NewStreamHTTPClient(60 * time.Second)
 	}
 	return &Provider{config: cfg, client: client}
 }
@@ -122,8 +124,9 @@ type thinkingConfig struct {
 }
 
 type generateResponse struct {
-	Candidates    []candidate    `json:"candidates"`
-	UsageMetadata *usageMetadata `json:"usageMetadata,omitempty"`
+	Candidates    []candidate     `json:"candidates"`
+	UsageMetadata *usageMetadata  `json:"usageMetadata,omitempty"`
+	Error         json.RawMessage `json:"error,omitempty"`
 }
 
 type candidate struct {
@@ -134,8 +137,39 @@ type candidate struct {
 type usageMetadata struct {
 	PromptTokenCount        int64 `json:"promptTokenCount"`
 	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+	ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
 	TotalTokenCount         int64 `json:"totalTokenCount"`
 	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+}
+
+func (u *usageMetadata) tokenUsage() agentcore.TokenUsage {
+	completion := u.CandidatesTokenCount + u.ThoughtsTokenCount
+	total := u.TotalTokenCount
+	if sum := u.PromptTokenCount + completion; sum > total {
+		total = sum
+	}
+	return agentcore.TokenUsage{
+		PromptTokens:     u.PromptTokenCount,
+		CacheReadTokens:  u.CachedContentTokenCount,
+		CompletionTokens: completion,
+		TotalTokens:      total,
+	}
+}
+
+func normalizeFinishReason(raw string, hasToolCalls bool) string {
+	switch raw {
+	case "STOP":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
+	case "MAX_TOKENS":
+		return "length"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY":
+		return "content_filter"
+	default:
+		return raw
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -143,28 +177,67 @@ type usageMetadata struct {
 // ---------------------------------------------------------------------------
 
 func ConvertMessages(msgs []agentcore.Message) (*content, []content) {
-	var system *content
+	var systemParts []part
 	var out []content
+
+	appendContent := func(role string, parts []part) {
+		if len(parts) == 0 {
+			return
+		}
+		// Merge consecutive same-role messages to preserve strict user/model alternation.
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Parts = append(out[n-1].Parts, parts...)
+			return
+		}
+		out = append(out, content{Role: role, Parts: parts})
+	}
 
 	for _, m := range msgs {
 		switch m.Role {
 		case agentcore.RoleSystem:
-			system = &content{
-				Parts: PartsFromMessage(m),
+			parts := PartsFromMessage(m)
+			if len(parts) == 1 && parts[0].Text == "" && parts[0].InlineData == nil && parts[0].FileData == nil {
+				continue
 			}
+			if len(systemParts) > 0 && len(parts) > 0 {
+				last := &systemParts[len(systemParts)-1]
+				if last.Text != "" && parts[0].Text != "" && last.InlineData == nil && last.FileData == nil && parts[0].InlineData == nil && parts[0].FileData == nil {
+					last.Text += "\n\n" + parts[0].Text
+					parts = parts[1:]
+				}
+			}
+			systemParts = append(systemParts, parts...)
 
 		case agentcore.RoleUser:
-			out = append(out, content{
-				Role:  "user",
-				Parts: PartsFromMessage(m),
-			})
+			appendContent("user", PartsFromMessage(m))
 
 		case agentcore.RoleAssistant:
-			c := content{Role: "model", Parts: PartsFromMessage(m)}
-			for _, tc := range m.ToolCalls {
+			parts := PartsFromMessage(m)
+			// Skip placeholder empty text part if tool calls will be appended.
+			if len(m.ToolCalls) > 0 && len(parts) == 1 && parts[0].Text == "" && !parts[0].Thought && parts[0].InlineData == nil && parts[0].FileData == nil {
+				parts = nil
+			}
+			sigByID := map[string]string{}
+			sigByIdx := []string{}
+			for _, bl := range m.Blocks {
+				if bl.Kind == agentcore.BlockKindToolCall && bl.Signature != "" {
+					if bl.ToolCallID != "" {
+						sigByID[bl.ToolCallID] = bl.Signature
+					}
+					sigByIdx = append(sigByIdx, bl.Signature)
+				} else if bl.Kind == agentcore.BlockKindToolCall {
+					sigByIdx = append(sigByIdx, "")
+				}
+			}
+			for i, tc := range m.ToolCalls {
 				var args map[string]any
 				_ = json.Unmarshal([]byte(tc.Arguments), &args)
-				c.Parts = append(c.Parts, part{
+				sig := sigByID[tc.ID]
+				if sig == "" && i < len(sigByIdx) {
+					sig = sigByIdx[i]
+				}
+				parts = append(parts, part{
+					ThoughtSignature: sig,
 					FunctionCall: &functionCall{
 						Name: tc.Name,
 						ID:   tc.ID,
@@ -172,33 +245,43 @@ func ConvertMessages(msgs []agentcore.Message) (*content, []content) {
 					},
 				})
 			}
-			if len(c.Parts) == 0 {
-				c.Parts = []part{{Text: ""}}
+			if len(parts) == 0 {
+				parts = []part{{Text: ""}}
 			}
-			out = append(out, c)
+			appendContent("model", parts)
 
 		case agentcore.RoleTool:
 			var respData map[string]any
-			if err := json.Unmarshal([]byte(m.Content), &respData); err != nil {
-				respData = map[string]any{"result": m.Content}
+			if err := json.Unmarshal([]byte(m.Content), &respData); err != nil || respData == nil {
+				if strings.TrimSpace(m.Content) == "null" {
+					respData = map[string]any{"result": nil}
+				} else {
+					respData = map[string]any{"result": m.Content}
+				}
 			}
-			fr := part{
+			parts := []part{{
 				FunctionResponse: &functionResponse{
 					Name:     m.Name,
 					ID:       m.ToolCallID,
 					Response: respData,
 				},
+			}}
+			for _, bl := range m.Blocks {
+				if bl.Kind == agentcore.BlockKindImage {
+					if imgPart, ok := ImagePartFromBlock(bl); ok {
+						parts = append(parts, imgPart)
+					}
+				}
 			}
-			// Group consecutive function responses into one "function" content
-			if n := len(out); n > 0 && out[n-1].Role == "function" {
-				out[n-1].Parts = append(out[n-1].Parts, fr)
-			} else {
-				out = append(out, content{
-					Role:  "function",
-					Parts: []part{fr},
-				})
-			}
+			// Vertex Gemini requires role "user" for functionResponse parts;
+			// Gemini v1beta accepts "user" as well.
+			appendContent("user", parts)
 		}
+	}
+
+	var system *content
+	if len(systemParts) > 0 {
+		system = &content{Parts: systemParts}
 	}
 	return system, out
 }
@@ -215,11 +298,13 @@ func PartsFromMessage(m agentcore.Message) []part {
 				parts = append(parts, part{Text: bl.Text})
 			}
 		case agentcore.BlockKindThinking:
-			parts = append(parts, part{
-				Text:             bl.Text,
-				Thought:          true,
-				ThoughtSignature: bl.Signature,
-			})
+			if bl.Text != "" || bl.Signature != "" {
+				parts = append(parts, part{
+					Text:             bl.Text,
+					Thought:          true,
+					ThoughtSignature: bl.Signature,
+				})
+			}
 		case agentcore.BlockKindImage:
 			if p, ok := ImagePartFromBlock(bl); ok {
 				parts = append(parts, p)
@@ -258,18 +343,19 @@ func ImagePartFromBlock(bl agentcore.ContentBlock) (part, bool) {
 }
 
 func ParseDataURL(raw string, fallbackMIME string) (data string, mime string, ok bool) {
-	if !strings.HasPrefix(raw, "data:") {
+	if len(raw) < 5 || !strings.EqualFold(raw[:5], "data:") {
 		return "", "", false
 	}
-	rest := strings.TrimPrefix(raw, "data:")
+	rest := raw[5:]
 	meta, encoded, found := strings.Cut(rest, ",")
 	if !found {
 		return "", "", false
 	}
-	if !strings.HasSuffix(meta, ";base64") {
+	params := strings.Split(meta, ";")
+	if len(params) == 0 || !strings.EqualFold(strings.TrimSpace(params[len(params)-1]), "base64") {
 		return "", "", false
 	}
-	mime = strings.TrimSuffix(meta, ";base64")
+	mime = strings.TrimSpace(params[0])
 	if mime == "" {
 		mime = fallbackMIME
 	}
@@ -306,9 +392,9 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 	gr := p.buildRequest(req)
 
 	model := p.resolveModel(req.Model)
-	url := fmt.Sprintf("%s/models/%s:generateContent", p.config.BaseURL, model)
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", p.config.BaseURL, url.PathEscape(model))
 
-	httpResp, err := p.doHTTP(ctx, url, gr)
+	httpResp, err := p.doHTTP(ctx, endpoint, gr)
 	if err != nil {
 		return nil, err
 	}
@@ -319,9 +405,16 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 		return nil, agentcore.NewHTTPProviderFailure("gemini", httpResp.StatusCode, body, httpResp.Header)
 	}
 
+	rawBody, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
 	var resp generateResponse
-	if err := json.NewDecoder(httpResp.Body).Decode(&resp); err != nil {
+	if err := json.Unmarshal(rawBody, &resp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	if len(resp.Error) > 0 && string(bytes.TrimSpace(resp.Error)) != "null" {
+		return nil, agentcore.NewHTTPProviderFailure("gemini", 0, rawBody, httpResp.Header)
 	}
 
 	return p.parseResponse(resp, req.ResponseFormat), nil
@@ -331,9 +424,9 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 	gr := p.buildRequest(req)
 
 	model := p.resolveModel(req.Model)
-	url := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", p.config.BaseURL, model)
+	endpoint := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", p.config.BaseURL, url.PathEscape(model))
 
-	httpResp, err := p.doHTTP(ctx, url, gr)
+	httpResp, err := p.doHTTP(ctx, endpoint, gr)
 	if err != nil {
 		return nil, err
 	}
@@ -350,16 +443,29 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 		defer httpResp.Body.Close()
 		defer close(ch)
 
-		var toolCallIndex int64
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(make([]byte, 256*1024), 1024*1024)
-
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
+		send := func(sd agentcore.StreamDelta) bool {
+			select {
+			case ch <- sd:
+				return true
+			case <-ctx.Done():
+				return false
 			}
-			data := strings.TrimPrefix(line, "data: ")
+		}
+
+		var toolCallIndex int64
+		sawToolCalls := false
+		reader := util.NewReader(httpResp.Body, 0, 0)
+
+		for {
+			ev, err := reader.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				send(agentcore.StreamDelta{Err: fmt.Errorf("gemini stream: %w", err)})
+				return
+			}
+			data := strings.TrimSpace(ev.Data)
 			if data == "" {
 				continue
 			}
@@ -368,20 +474,15 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
 			}
+			if len(chunk.Error) > 0 && string(bytes.TrimSpace(chunk.Error)) != "null" {
+				send(agentcore.StreamDelta{Err: agentcore.NewHTTPProviderFailure("gemini", 0, []byte(data), httpResp.Header)})
+				return
+			}
 
 			if len(chunk.Candidates) == 0 {
 				if chunk.UsageMetadata != nil {
-					sd := agentcore.StreamDelta{
-						Usage: &agentcore.TokenUsage{
-							PromptTokens:     chunk.UsageMetadata.PromptTokenCount,
-							CacheReadTokens:  chunk.UsageMetadata.CachedContentTokenCount,
-							CompletionTokens: chunk.UsageMetadata.CandidatesTokenCount,
-							TotalTokens:      chunk.UsageMetadata.TotalTokenCount,
-						},
-					}
-					select {
-					case ch <- sd:
-					case <-ctx.Done():
+					usage := chunk.UsageMetadata.tokenUsage()
+					if !send(agentcore.StreamDelta{Usage: &usage}) {
 						return
 					}
 				}
@@ -391,57 +492,60 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 			cand := chunk.Candidates[0]
 			var sd agentcore.StreamDelta
 
-			for _, p := range cand.Content.Parts {
-				if p.Text != "" {
-					if p.Thought {
+			for _, pt := range cand.Content.Parts {
+				if pt.Thought {
+					if pt.Text != "" || pt.ThoughtSignature != "" {
 						sd.Blocks = agentcore.MergeContentBlocks(sd.Blocks, agentcore.ContentBlock{
 							Kind:      agentcore.BlockKindThinking,
-							Text:      p.Text,
-							Signature: p.ThoughtSignature,
-						})
-					} else {
-						sd.Content += p.Text
-						sd.Blocks = agentcore.MergeContentBlocks(sd.Blocks, agentcore.ContentBlock{
-							Kind: agentcore.BlockKindText,
-							Text: p.Text,
+							Text:      pt.Text,
+							Signature: pt.ThoughtSignature,
 						})
 					}
+				} else if pt.Text != "" {
+					sd.Content += pt.Text
+					sd.Blocks = agentcore.MergeContentBlocks(sd.Blocks, agentcore.ContentBlock{
+						Kind: agentcore.BlockKindText,
+						Text: pt.Text,
+					})
 				}
-				if p.FunctionCall != nil {
-					argsJSON, _ := json.Marshal(p.FunctionCall.Args)
+				if pt.FunctionCall != nil {
+					sawToolCalls = true
+					argsJSON, _ := json.Marshal(pt.FunctionCall.Args)
+					if len(argsJSON) == 0 || string(argsJSON) == "null" {
+						argsJSON = []byte("{}")
+					}
+					id := pt.FunctionCall.ID
+					if id == "" {
+						id = fmt.Sprintf("call_%s_%d", pt.FunctionCall.Name, toolCallIndex)
+					}
 					sd.ToolCalls = append(sd.ToolCalls, agentcore.ToolCallDelta{
 						Index:     toolCallIndex,
-						ID:        p.FunctionCall.ID,
-						Name:      p.FunctionCall.Name,
+						ID:        id,
+						Name:      pt.FunctionCall.Name,
 						Arguments: string(argsJSON),
 					})
 					sd.Blocks = agentcore.MergeContentBlocks(sd.Blocks, agentcore.ContentBlock{
 						Kind:       agentcore.BlockKindToolCall,
-						ToolCallID: p.FunctionCall.ID,
-						Name:       p.FunctionCall.Name,
+						ToolCallID: id,
+						Name:       pt.FunctionCall.Name,
 						Arguments:  string(argsJSON),
-						Signature:  p.ThoughtSignature,
+						Signature:  pt.ThoughtSignature,
 					})
 					toolCallIndex++
 				}
 			}
 
 			if chunk.UsageMetadata != nil {
-				sd.Usage = &agentcore.TokenUsage{
-					PromptTokens:     chunk.UsageMetadata.PromptTokenCount,
-					CacheReadTokens:  chunk.UsageMetadata.CachedContentTokenCount,
-					CompletionTokens: chunk.UsageMetadata.CandidatesTokenCount,
-					TotalTokens:      chunk.UsageMetadata.TotalTokenCount,
-				}
+				usage := chunk.UsageMetadata.tokenUsage()
+				sd.Usage = &usage
 			}
 
-			if cand.FinishReason == "STOP" || cand.FinishReason == "MAX_TOKENS" {
+			if cand.FinishReason != "" {
+				sd.FinishReason = normalizeFinishReason(cand.FinishReason, sawToolCalls)
 				sd.Done = true
 			}
 
-			select {
-			case ch <- sd:
-			case <-ctx.Done():
+			if !send(sd) {
 				return
 			}
 		}
@@ -520,12 +624,7 @@ func (p *Provider) parseResponse(resp generateResponse, format *agentcore.Respon
 	pr := &agentcore.ProviderResponse{}
 
 	if resp.UsageMetadata != nil {
-		pr.Usage = agentcore.TokenUsage{
-			PromptTokens:     resp.UsageMetadata.PromptTokenCount,
-			CacheReadTokens:  resp.UsageMetadata.CachedContentTokenCount,
-			CompletionTokens: resp.UsageMetadata.CandidatesTokenCount,
-			TotalTokens:      resp.UsageMetadata.TotalTokenCount,
-		}
+		pr.Usage = resp.UsageMetadata.tokenUsage()
 	}
 
 	if len(resp.Candidates) == 0 {
@@ -535,46 +634,52 @@ func (p *Provider) parseResponse(resp generateResponse, format *agentcore.Respon
 	cand := resp.Candidates[0]
 	var textParts []string
 	var blocks []agentcore.ContentBlock
+	var callIdx int
 
-	for _, p := range cand.Content.Parts {
-		if p.Text != "" {
-			if p.Thought {
+	for _, pt := range cand.Content.Parts {
+		if pt.Thought {
+			if pt.Text != "" || pt.ThoughtSignature != "" {
 				blocks = append(blocks, agentcore.ContentBlock{
 					Kind:      agentcore.BlockKindThinking,
-					Text:      p.Text,
-					Signature: p.ThoughtSignature,
-				})
-			} else {
-				textParts = append(textParts, p.Text)
-				blocks = append(blocks, agentcore.ContentBlock{
-					Kind: agentcore.BlockKindText,
-					Text: p.Text,
+					Text:      pt.Text,
+					Signature: pt.ThoughtSignature,
 				})
 			}
+		} else if pt.Text != "" {
+			textParts = append(textParts, pt.Text)
+			blocks = append(blocks, agentcore.ContentBlock{
+				Kind: agentcore.BlockKindText,
+				Text: pt.Text,
+			})
 		}
-		if p.FunctionCall != nil {
-			argsJSON, _ := json.Marshal(p.FunctionCall.Args)
-			id := p.FunctionCall.ID
-			if id == "" {
-				id = fmt.Sprintf("call_%s", p.FunctionCall.Name)
+		if pt.FunctionCall != nil {
+			argsJSON, _ := json.Marshal(pt.FunctionCall.Args)
+			if len(argsJSON) == 0 || string(argsJSON) == "null" {
+				argsJSON = []byte("{}")
 			}
+			id := pt.FunctionCall.ID
+			if id == "" {
+				id = fmt.Sprintf("call_%s_%d", pt.FunctionCall.Name, callIdx)
+			}
+			callIdx++
 			pr.ToolCalls = append(pr.ToolCalls, agentcore.ToolCall{
 				ID:        id,
-				Name:      p.FunctionCall.Name,
+				Name:      pt.FunctionCall.Name,
 				Arguments: string(argsJSON),
 			})
 			blocks = append(blocks, agentcore.ContentBlock{
 				Kind:       agentcore.BlockKindToolCall,
 				ToolCallID: id,
-				Name:       p.FunctionCall.Name,
+				Name:       pt.FunctionCall.Name,
 				Arguments:  string(argsJSON),
-				Signature:  p.ThoughtSignature,
+				Signature:  pt.ThoughtSignature,
 			})
 		}
 	}
 
 	pr.Content = strings.Join(textParts, "")
 	pr.Blocks = blocks
+	pr.FinishReason = normalizeFinishReason(cand.FinishReason, len(pr.ToolCalls) > 0)
 	pr.Structured = agentcore.ExtractStructuredContent(pr.Content, format)
 	return pr
 }
@@ -597,6 +702,9 @@ func (p *Provider) doHTTP(ctx context.Context, url string, body any) (*http.Resp
 		httpReq.Header.Set("x-goog-api-key", p.config.APIKey)
 	}
 	for k, v := range p.config.ExtraHeaders {
+		if strings.EqualFold(k, "Content-Type") {
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 

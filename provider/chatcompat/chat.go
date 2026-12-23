@@ -1,11 +1,12 @@
 package chatcompat
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"strings"
@@ -73,7 +74,7 @@ func New(cfg Config) *Provider {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+		client = util.NewStreamHTTPClient(60 * time.Second)
 	}
 	return &Provider{
 		config: cfg,
@@ -165,9 +166,10 @@ type chatFunctionCall struct {
 }
 
 type chatResponse struct {
-	ID      string       `json:"id"`
-	Choices []chatChoice `json:"choices"`
-	Usage   chatUsage    `json:"usage"`
+	ID      string          `json:"id"`
+	Choices []chatChoice    `json:"choices"`
+	Usage   chatUsage       `json:"usage"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
 type chatChoice struct {
@@ -186,9 +188,10 @@ type chatUsage struct {
 }
 
 type chatChunk struct {
-	ID      string        `json:"id"`
-	Choices []chunkChoice `json:"choices"`
-	Usage   *chatUsage    `json:"usage,omitempty"`
+	ID      string          `json:"id"`
+	Choices []chunkChoice   `json:"choices"`
+	Usage   *chatUsage      `json:"usage,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
 type chunkChoice struct {
@@ -248,14 +251,34 @@ type chunkFunctionCall struct {
 // --- type conversion helpers ---
 
 func ToMessages(msgs []agentcore.Message) []chatMessage {
-	out := make([]chatMessage, len(msgs))
-	for i, m := range msgs {
+	out := make([]chatMessage, 0, len(msgs))
+	var pendingToolImages []chatContentPart
+	flushPendingImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		out = append(out, chatMessage{
+			Role:    "user",
+			Content: pendingToolImages,
+		})
+		pendingToolImages = nil
+	}
+	for _, m := range msgs {
+		if m.Role != agentcore.RoleTool {
+			flushPendingImages()
+		}
 		cm := chatMessage{
 			Role:       string(m.Role),
 			ToolCallID: m.ToolCallID,
 			Name:       m.Name,
 		}
-		cm.Content = MessageContent(m)
+		if m.Role == agentcore.RoleTool {
+			textContent, imgs := splitToolMessageContent(m)
+			cm.Content = textContent
+			pendingToolImages = append(pendingToolImages, imgs...)
+		} else {
+			cm.Content = MessageContent(m)
+		}
 		if m.Role == agentcore.RoleAssistant {
 			var reasoningParts []string
 			for _, bl := range m.Blocks {
@@ -277,9 +300,40 @@ func ToMessages(msgs []agentcore.Message) []chatMessage {
 				},
 			})
 		}
-		out[i] = cm
+		out = append(out, cm)
 	}
+	flushPendingImages()
 	return out
+}
+
+func splitToolMessageContent(m agentcore.Message) (string, []chatContentPart) {
+	if len(m.Blocks) == 0 {
+		return m.Content, nil
+	}
+	var texts []string
+	if m.Content != "" {
+		texts = append(texts, m.Content)
+	}
+	var imgs []chatContentPart
+	for _, bl := range m.Blocks {
+		switch bl.Kind {
+		case agentcore.BlockKindText:
+			if bl.Text != "" {
+				texts = append(texts, bl.Text)
+			}
+		case agentcore.BlockKindImage:
+			if bl.URL != "" {
+				imgs = append(imgs, chatContentPart{
+					Type: "image_url",
+					ImageURL: &chatImageURL{
+						URL:    bl.URL,
+						Detail: bl.Detail,
+					},
+				})
+			}
+		}
+	}
+	return strings.Join(texts, "\n"), imgs
 }
 
 func MessageContent(m agentcore.Message) any {
@@ -349,12 +403,19 @@ func (p *Provider) Complete(ctx context.Context, req *agentcore.ProviderRequest)
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
-		return nil, agentcore.NewHTTPProviderFailure("", httpResp.StatusCode, body, httpResp.Header)
+		return nil, agentcore.NewHTTPProviderFailure("chat", httpResp.StatusCode, body, httpResp.Header)
 	}
 
+	rawBody, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
 	var chatResp chatResponse
-	if err := json.NewDecoder(httpResp.Body).Decode(&chatResp); err != nil {
+	if err := json.Unmarshal(rawBody, &chatResp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
+	}
+	if len(chatResp.Error) > 0 && string(bytes.TrimSpace(chatResp.Error)) != "null" {
+		return nil, agentcore.NewHTTPProviderFailure("chat", 0, rawBody, httpResp.Header)
 	}
 
 	if len(chatResp.Choices) == 0 {
@@ -411,7 +472,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 4096))
 		httpResp.Body.Close()
-		return nil, agentcore.NewHTTPProviderFailure("", httpResp.StatusCode, body, httpResp.Header)
+		return nil, agentcore.NewHTTPProviderFailure("chat", httpResp.StatusCode, body, httpResp.Header)
 	}
 
 	ch := make(chan agentcore.StreamDelta, 64)
@@ -420,15 +481,37 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 		defer httpResp.Body.Close()
 		defer close(ch)
 
+		send := func(sd agentcore.StreamDelta) bool {
+			select {
+			case ch <- sd:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		type toolCallInfo struct {
+			id   string
+			name string
+		}
+		toolCallsByIndex := map[int64]*toolCallInfo{}
+
 		var contentNormalizer streamTextNormalizer
 		var reasoningNormalizer streamTextNormalizer
-		scanner := bufio.NewScanner(httpResp.Body)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+		reader := util.NewReader(httpResp.Body, 0, 0)
+		for {
+			ev, err := reader.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				send(agentcore.StreamDelta{Err: fmt.Errorf("chat stream: %w", err)})
+				return
+			}
+			data := strings.TrimSpace(ev.Data)
+			if data == "" {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				return
 			}
@@ -436,6 +519,10 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 			var chunk chatChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
+			}
+			if len(chunk.Error) > 0 && string(bytes.TrimSpace(chunk.Error)) != "null" {
+				send(agentcore.StreamDelta{Err: agentcore.NewHTTPProviderFailure("chat", 0, []byte(data), httpResp.Header)})
+				return
 			}
 			// Final chunk may have usage but no choices
 			if chunk.Usage != nil {
@@ -448,9 +535,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 						CacheWriteTokens: chunk.Usage.PromptTokensDetails.CacheWriteTokens,
 					},
 				}
-				select {
-				case ch <- sd:
-				case <-ctx.Done():
+				if !send(sd) {
 					return
 				}
 			}
@@ -480,23 +565,32 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 			}
 
 			for _, tc := range delta.ToolCalls {
+				info := toolCallsByIndex[tc.Index]
+				if info == nil {
+					info = &toolCallInfo{}
+					toolCallsByIndex[tc.Index] = info
+				}
+				if tc.ID != "" {
+					info.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					info.name = tc.Function.Name
+				}
 				sd.ToolCalls = append(sd.ToolCalls, agentcore.ToolCallDelta{
 					Index:     tc.Index,
-					ID:        tc.ID,
-					Name:      tc.Function.Name,
+					ID:        info.id,
+					Name:      info.name,
 					Arguments: tc.Function.Arguments,
 				})
 				sd.Blocks = agentcore.MergeContentBlocks(sd.Blocks, agentcore.ContentBlock{
 					Kind:       agentcore.BlockKindToolCall,
-					ToolCallID: tc.ID,
-					Name:       tc.Function.Name,
+					ToolCallID: info.id,
+					Name:       info.name,
 					Arguments:  tc.Function.Arguments,
 				})
 			}
 
-			select {
-			case ch <- sd:
-			case <-ctx.Done():
+			if !send(sd) {
 				return
 			}
 		}
@@ -633,11 +727,16 @@ func (p *Provider) doHTTP(ctx context.Context, body any, extra map[string]any) (
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+p.config.APIKey)
+	if p.config.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+p.config.APIKey)
+	}
 	if p.config.OrgID != "" {
 		httpReq.Header.Set("OpenAI-Organization", p.config.OrgID)
 	}
 	for k, v := range p.config.ExtraHeaders {
+		if strings.EqualFold(k, "Content-Type") {
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 

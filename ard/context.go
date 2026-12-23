@@ -18,6 +18,10 @@ type ContextProcessor struct {
 	MaxRemoteContexts int
 	BaseURL           string
 	VerifyIdentity    func(context.Context, string, string) error
+	// Authorize, when set, approves every remote @context or @import URL
+	// before it is fetched.
+	Authorize       func(context.Context, string) error
+	remainingBudget *int
 }
 
 type JSONLDError struct {
@@ -66,9 +70,13 @@ func (processor ContextProcessor) ExpandDocument(ctx context.Context, data json.
 	}
 	limit := processor.MaxRemoteContexts
 	if limit <= 0 {
-		limit = 16
+		if processor.remainingBudget != nil {
+			limit = *processor.remainingBudget
+		} else {
+			limit = 16
+		}
 	}
-	expansion := &contextExpansion{ctx: ctx, client: processor.Client, remaining: limit, loading: map[string]bool{}}
+	expansion := &contextExpansion{ctx: ctx, client: processor.Client, remaining: limit, loading: map[string]bool{}, authorize: processor.Authorize, budgetPtr: processor.remainingBudget}
 	active := entryContext{terms: map[string]contextTerm{}}
 	base, err := decodeContextJSON([]byte(baseContextJSON))
 	if err != nil {
@@ -236,6 +244,8 @@ type entryContext struct {
 }
 
 type contextExpansion struct {
+	authorize          func(context.Context, string) error
+	budgetPtr          *int
 	validationContexts map[string]bool
 	remoteDepth        int
 	ctx                context.Context
@@ -413,6 +423,14 @@ func (expansion *contextExpansion) apply(active entryContext, raw any, source st
 		}
 		expansion.loading[target] = true
 		defer delete(expansion.loading, target)
+		if expansion.budgetPtr != nil {
+			*expansion.budgetPtr--
+		}
+		if expansion.authorize != nil {
+			if err := expansion.authorize(expansion.ctx, target); err != nil {
+				return active, newJSONLDError("loading remote context failed", "remote context not authorized: %w", err)
+			}
+		}
 		data, _, finalURL, err := expansion.client.fetch(expansion.ctx, target, "application/ld+json, application/json")
 		if err != nil {
 			return active, newJSONLDError("loading remote context failed", "remote context loading: %w", err)
@@ -451,6 +469,19 @@ func (expansion *contextExpansion) apply(active entryContext, raw any, source st
 			expansion.remaining--
 			if expansion.remaining < 0 {
 				return active, newJSONLDError("context overflow", "remote context budget exceeded")
+			}
+			if expansion.loading[resolved] {
+				return active, newJSONLDError("context overflow", "cyclic remote context")
+			}
+			expansion.loading[resolved] = true
+			defer delete(expansion.loading, resolved)
+			if expansion.budgetPtr != nil {
+				*expansion.budgetPtr--
+			}
+			if expansion.authorize != nil {
+				if err := expansion.authorize(expansion.ctx, resolved); err != nil {
+					return active, newJSONLDError("loading remote context failed", "imported context not authorized: %w", err)
+				}
 			}
 			data, _, finalURL, err := expansion.client.fetch(expansion.ctx, resolved, "application/ld+json, application/json")
 			if err != nil {
@@ -1161,6 +1192,16 @@ func (expansion *contextExpansion) node(object map[string]any, active entryConte
 					if key == "@id" {
 						if _, duplicate := node[key]; duplicate {
 							return nil, newJSONLDError("colliding keywords", "duplicate @id")
+						}
+					}
+					if key == "@reverse" {
+						if incoming, ok := value.(map[string]any); ok {
+							if existing, ok := node["@reverse"].(map[string]any); ok {
+								for rk, rv := range incoming {
+									existing[rk] = rv
+								}
+								continue
+							}
 						}
 					}
 					if values, ok := value.([]any); ok {

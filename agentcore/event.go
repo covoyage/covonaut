@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -223,6 +225,51 @@ type ModelFailoverEvent struct {
 	FromModel string `json:"from_model,omitempty"`
 	ToModel   string `json:"to_model,omitempty"`
 	Err       error  `json:"-"`
+}
+
+func (e ModelFailoverEvent) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type      EventType `json:"type"`
+		Timestamp time.Time `json:"timestamp"`
+		RunInfo   *RunInfo  `json:"run_info,omitempty"`
+		Attempt   int       `json:"attempt"`
+		From      string    `json:"from,omitempty"`
+		To        string    `json:"to,omitempty"`
+		FromModel string    `json:"from_model,omitempty"`
+		ToModel   string    `json:"to_model,omitempty"`
+		Error     string    `json:"error,omitempty"`
+		ErrorType string    `json:"error_type,omitempty"`
+	}{e.Kind, e.At, e.Run, e.Attempt, e.From, e.To, e.FromModel, e.ToModel, util.ErrorString(e.Err), errorType(e.Err)})
+}
+
+func (e *ModelFailoverEvent) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type      EventType `json:"type"`
+		Timestamp time.Time `json:"timestamp"`
+		RunInfo   *RunInfo  `json:"run_info,omitempty"`
+		Attempt   int       `json:"attempt"`
+		From      string    `json:"from,omitempty"`
+		To        string    `json:"to,omitempty"`
+		FromModel string    `json:"from_model,omitempty"`
+		ToModel   string    `json:"to_model,omitempty"`
+		Error     string    `json:"error,omitempty"`
+		ErrorType string    `json:"error_type,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	e.Kind = raw.Type
+	e.At = raw.Timestamp
+	e.Run = raw.RunInfo
+	e.Attempt = raw.Attempt
+	e.From = raw.From
+	e.To = raw.To
+	e.FromModel = raw.FromModel
+	e.ToModel = raw.ToModel
+	if raw.Error != "" {
+		e.Err = reconstructError(raw.Error, raw.ErrorType)
+	}
+	return nil
 }
 
 type ToolCallStartEvent struct {
@@ -497,13 +544,15 @@ type EventHandler func(Event)
 // (e.g. an SSE writer closure) must be unregistered when the request ends,
 // otherwise it leaks and keeps writing to a stale sink on subsequent requests.
 type EventBus struct {
-	mu       sync.RWMutex
-	handlers map[EventType]map[uint64]EventHandler
-	global   map[uint64]EventHandler
-	nextID   atomic.Uint64
-	ch       chan Event
-	done     chan struct{}
-	closed   bool
+	mu          sync.RWMutex
+	handlers    map[EventType]map[uint64]EventHandler
+	global      map[uint64]EventHandler
+	nextID      atomic.Uint64
+	dispatchGID atomic.Uint64
+	ch          chan Event
+	stopCh      chan struct{}
+	done        chan struct{}
+	closed      bool
 }
 
 const defaultEventBufSize = 256
@@ -513,37 +562,72 @@ func NewEventBus() *EventBus {
 		handlers: make(map[EventType]map[uint64]EventHandler),
 		global:   make(map[uint64]EventHandler),
 		ch:       make(chan Event, defaultEventBufSize),
+		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
 	go eb.dispatch()
 	return eb
 }
 
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	fields := strings.Fields(string(buf[:n]))
+	if len(fields) >= 2 {
+		if id, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+func (eb *EventBus) isDispatchGoroutine() bool {
+	gid := eb.dispatchGID.Load()
+	return gid != 0 && currentGoroutineID() == gid
+}
+
+func (eb *EventBus) handleEvent(e Event) {
+	if ds, ok := e.(*drainSentinel); ok {
+		close(ds.ack)
+		return
+	}
+
+	eb.mu.RLock()
+	globals := make([]EventHandler, 0, len(eb.global))
+	for _, h := range eb.global {
+		globals = append(globals, h)
+	}
+	typedMap := eb.handlers[e.EventKind()]
+	typed := make([]EventHandler, 0, len(typedMap))
+	for _, h := range typedMap {
+		typed = append(typed, h)
+	}
+	eb.mu.RUnlock()
+
+	for _, h := range globals {
+		eb.safeCall(h, e)
+	}
+	for _, h := range typed {
+		eb.safeCall(h, e)
+	}
+}
+
 func (eb *EventBus) dispatch() {
+	eb.dispatchGID.Store(currentGoroutineID())
 	defer close(eb.done)
-	for e := range eb.ch {
-		if ds, ok := e.(*drainSentinel); ok {
-			close(ds.ack)
-			continue
-		}
-
-		eb.mu.RLock()
-		globals := make([]EventHandler, 0, len(eb.global))
-		for _, h := range eb.global {
-			globals = append(globals, h)
-		}
-		typedMap := eb.handlers[e.EventKind()]
-		typed := make([]EventHandler, 0, len(typedMap))
-		for _, h := range typedMap {
-			typed = append(typed, h)
-		}
-		eb.mu.RUnlock()
-
-		for _, h := range globals {
-			eb.safeCall(h, e)
-		}
-		for _, h := range typed {
-			eb.safeCall(h, e)
+	for {
+		select {
+		case e := <-eb.ch:
+			eb.handleEvent(e)
+		case <-eb.stopCh:
+			for {
+				select {
+				case e := <-eb.ch:
+					eb.handleEvent(e)
+				default:
+					return
+				}
+			}
 		}
 	}
 }
@@ -615,17 +699,40 @@ func (eb *EventBus) offAllID(id uint64) {
 // the caller (typically the agent main loop). Dropped events are preferable to
 // a stalled agent — consumers that need guaranteed delivery should use a
 // persistent store or checkpoint mechanism instead.
+func isTerminalEvent(e Event) bool {
+	if e == nil {
+		return false
+	}
+	switch e.EventKind() {
+	case EventAgentEnd, EventAgentError, EventAgentInterrupt, EventToolCallEnd:
+		return true
+	default:
+		return false
+	}
+}
+
+// Emit dispatches an event to the async processing goroutine.
+// Non-blocking for ordinary events so callers do not stall when the buffer is
+// full. Terminal events (agent end/error/interrupt, tool call end) wait for
+// buffer space unless the bus is closed or called re-entrantly from dispatch.
 func (eb *EventBus) Emit(e Event) {
-	eb.mu.Lock()
-	if eb.closed {
-		eb.mu.Unlock()
+	eb.mu.RLock()
+	closed := eb.closed
+	eb.mu.RUnlock()
+	if closed {
+		return
+	}
+	if isTerminalEvent(e) && !eb.isDispatchGoroutine() {
+		select {
+		case eb.ch <- e:
+		case <-eb.stopCh:
+		}
 		return
 	}
 	select {
 	case eb.ch <- e:
 	default:
 	}
-	eb.mu.Unlock()
 }
 
 // Close shuts down the event bus. All queued events are processed before Close returns.
@@ -633,36 +740,41 @@ func (eb *EventBus) Close() {
 	eb.mu.Lock()
 	if eb.closed {
 		eb.mu.Unlock()
+		if !eb.isDispatchGoroutine() {
+			<-eb.done
+		}
 		return
 	}
 	eb.closed = true
+	close(eb.stopCh)
 	eb.mu.Unlock()
-	close(eb.ch)
-	<-eb.done
+	if !eb.isDispatchGoroutine() {
+		<-eb.done
+	}
 }
 
 // Drain blocks until all currently queued events have been processed.
-// If the channel buffer is full, it spins briefly to ensure the sentinel
-// is eventually enqueued rather than blocking the caller indefinitely.
-// If the EventBus has been closed, Drain returns immediately without panic.
+// If the EventBus has been closed, or if called re-entrantly from inside an
+// event handler on the dispatch goroutine, Drain returns immediately.
 func (eb *EventBus) Drain() {
+	if eb.isDispatchGoroutine() {
+		return
+	}
+	eb.mu.RLock()
+	closed := eb.closed
+	eb.mu.RUnlock()
+	if closed {
+		return
+	}
 	ack := make(chan struct{})
 	ds := &drainSentinel{baseEvent: newBase("drain"), ack: ack}
-	for {
-		eb.mu.Lock()
-		if eb.closed {
-			eb.mu.Unlock()
-			return
-		}
+	select {
+	case eb.ch <- ds:
 		select {
-		case eb.ch <- ds:
-			eb.mu.Unlock()
-			<-ack
-			return
-		default:
-			eb.mu.Unlock()
-			runtime.Gosched()
+		case <-ack:
+		case <-eb.done:
 		}
+	case <-eb.stopCh:
 	}
 }
 

@@ -334,11 +334,14 @@ func ValidateEntry(entry Entry) ([]string, error) {
 		if err != nil || identity.Scheme == "" {
 			return nil, fmt.Errorf("ard: invalid trust identity")
 		}
-		if identity.Scheme == "spiffe" || identity.Scheme == "https" {
+		switch identity.Scheme {
+		case "spiffe", "https":
 			publisher, _ := Publisher(entry.Identifier)
 			if !strings.EqualFold(identity.Hostname(), publisher) {
 				return nil, fmt.Errorf("ard: trust identity does not match publisher")
 			}
+		default:
+			return nil, fmt.Errorf("ard: unsupported trust identity scheme %q", identity.Scheme)
 		}
 	}
 	if len(entry.RepresentativeQueries) < 2 || len(entry.RepresentativeQueries) > 5 {

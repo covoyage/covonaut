@@ -71,12 +71,12 @@ type PromptMessage struct {
 }
 
 type PromptContent struct {
-	Type        string           `json:"type"`
-	Text        string           `json:"text,omitempty"`
-	Data        string           `json:"data,omitempty"`
-	MIMEType    string           `json:"mimeType,omitempty"`
+	Type        string            `json:"type"`
+	Text        string            `json:"text,omitempty"`
+	Data        string            `json:"data,omitempty"`
+	MIMEType    string            `json:"mimeType,omitempty"`
 	Resource    *EmbeddedResource `json:"resource,omitempty"`
-	Annotations *Annotations     `json:"annotations,omitempty"`
+	Annotations *Annotations      `json:"annotations,omitempty"`
 }
 
 type resourceListResult struct {
@@ -130,15 +130,15 @@ type discoveryState struct {
 
 	cfg DiscoveryConfig
 
-	resources              []Resource
-	resourcesLoaded        bool
-	resourceTemplates      []ResourceTemplate
+	resources               []Resource
+	resourcesLoaded         bool
+	resourceTemplates       []ResourceTemplate
 	resourceTemplatesLoaded bool
-	prompts                []Prompt
-	promptsLoaded          bool
-	resourceContents       map[string]*ReadResourceResult
-	promptResults          map[string]*PromptResult
-	subscribedResources    map[string]struct{}
+	prompts                 []Prompt
+	promptsLoaded           bool
+	resourceContents        map[string]*ReadResourceResult
+	promptResults           map[string]*PromptResult
+	subscribedResources     map[string]struct{}
 }
 
 func NewDiscoveryExtension(client DiscoveryClient, cfg DiscoveryToolConfig) (*DiscoveryExtension, error) {
@@ -164,8 +164,8 @@ func NewDiscoveryExtension(client DiscoveryClient, cfg DiscoveryToolConfig) (*Di
 
 func (e *DiscoveryExtension) Name() string                                           { return e.name }
 func (e *DiscoveryExtension) Init(ctx context.Context, agent *agentcore.Agent) error { return nil }
-func (e *DiscoveryExtension) Dispose() error                                          { return nil }
-func (e *DiscoveryExtension) Tools() []*agentcore.Tool                                { return e.tools }
+func (e *DiscoveryExtension) Dispose() error                                         { return nil }
+func (e *DiscoveryExtension) Tools() []*agentcore.Tool                               { return e.tools }
 
 func (c *Client) ListResources(ctx context.Context) ([]Resource, error) {
 	return listResources(ctx, c.discovery, c.invokeDiscovery)
@@ -244,13 +244,18 @@ func (c *HTTPClient) invokeDiscovery(ctx context.Context, method string, params 
 	return err
 }
 
+const (
+	maxDiscoveryCacheEntries = 256
+)
+
 func listResources(ctx context.Context, state *discoveryState, rpc discoveryRPC) ([]Resource, error) {
 	if resources, ok := state.cachedResources(); ok {
 		return resources, nil
 	}
 	var out []Resource
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 0; page < maxPaginationPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -264,8 +269,13 @@ func listResources(ctx context.Context, state *discoveryState, rpc discoveryRPC)
 			state.storeResources(out)
 			return out, nil
 		}
+		if _, dup := seen[result.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp resources/list: repeated pagination cursor %q", result.NextCursor)
+		}
+		seen[result.NextCursor] = struct{}{}
 		cursor = result.NextCursor
 	}
+	return nil, fmt.Errorf("mcp resources/list: pagination exceeded %d pages", maxPaginationPages)
 }
 
 func readResource(ctx context.Context, state *discoveryState, rpc discoveryRPC, uri string) (*ReadResourceResult, error) {
@@ -286,7 +296,8 @@ func listResourceTemplates(ctx context.Context, state *discoveryState, rpc disco
 	}
 	var out []ResourceTemplate
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 0; page < maxPaginationPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -300,8 +311,13 @@ func listResourceTemplates(ctx context.Context, state *discoveryState, rpc disco
 			state.storeResourceTemplates(out)
 			return out, nil
 		}
+		if _, dup := seen[result.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp resources/templates/list: repeated pagination cursor %q", result.NextCursor)
+		}
+		seen[result.NextCursor] = struct{}{}
 		cursor = result.NextCursor
 	}
+	return nil, fmt.Errorf("mcp resources/templates/list: pagination exceeded %d pages", maxPaginationPages)
 }
 
 func listPrompts(ctx context.Context, state *discoveryState, rpc discoveryRPC) ([]Prompt, error) {
@@ -310,7 +326,8 @@ func listPrompts(ctx context.Context, state *discoveryState, rpc discoveryRPC) (
 	}
 	var out []Prompt
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 0; page < maxPaginationPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -324,8 +341,13 @@ func listPrompts(ctx context.Context, state *discoveryState, rpc discoveryRPC) (
 			state.storePrompts(out)
 			return out, nil
 		}
+		if _, dup := seen[result.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp prompts/list: repeated pagination cursor %q", result.NextCursor)
+		}
+		seen[result.NextCursor] = struct{}{}
 		cursor = result.NextCursor
 	}
+	return nil, fmt.Errorf("mcp prompts/list: pagination exceeded %d pages", maxPaginationPages)
 }
 
 func getPrompt(ctx context.Context, state *discoveryState, rpc discoveryRPC, name string, arguments map[string]any) (*PromptResult, error) {
@@ -620,31 +642,43 @@ func handleDiscoveryNotification(
 
 func (c *Client) refreshResourceAsync(uri string) {
 	go func() {
-		result, err := readResource(context.Background(), c.discovery, c.invokeDiscovery, uri)
+		result, err := readResource(c.bgCtx, c.discovery, c.invokeDiscovery, uri)
 		if err != nil {
-			c.discovery.onAsyncRefreshError(context.Background(), err)
+			if c.bgCtx.Err() != nil {
+				return
+			}
+			c.discovery.onAsyncRefreshError(c.bgCtx, err)
 			return
 		}
-		c.discovery.onResourceUpdated(context.Background(), uri, result)
+		c.discovery.onResourceUpdated(c.bgCtx, uri, result)
 	}()
 }
 
 func (c *Client) refreshResourcesListAsync() {
 	go func() {
-		if _, err := listResources(context.Background(), c.discovery, c.invokeDiscovery); err != nil {
-			c.discovery.onAsyncRefreshError(context.Background(), err)
+		if _, err := listResources(c.bgCtx, c.discovery, c.invokeDiscovery); err != nil {
+			if c.bgCtx.Err() != nil {
+				return
+			}
+			c.discovery.onAsyncRefreshError(c.bgCtx, err)
 			return
 		}
-		if _, err := listResourceTemplates(context.Background(), c.discovery, c.invokeDiscovery); err != nil {
-			c.discovery.onAsyncRefreshError(context.Background(), err)
+		if _, err := listResourceTemplates(c.bgCtx, c.discovery, c.invokeDiscovery); err != nil {
+			if c.bgCtx.Err() != nil {
+				return
+			}
+			c.discovery.onAsyncRefreshError(c.bgCtx, err)
 		}
 	}()
 }
 
 func (c *Client) refreshPromptsListAsync() {
 	go func() {
-		if _, err := listPrompts(context.Background(), c.discovery, c.invokeDiscovery); err != nil {
-			c.discovery.onAsyncRefreshError(context.Background(), err)
+		if _, err := listPrompts(c.bgCtx, c.discovery, c.invokeDiscovery); err != nil {
+			if c.bgCtx.Err() != nil {
+				return
+			}
+			c.discovery.onAsyncRefreshError(c.bgCtx, err)
 		}
 	}()
 }
@@ -723,6 +757,12 @@ func (s *discoveryState) storeResource(uri string, result *ReadResourceResult) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.resourceContents[uri]; !exists && len(s.resourceContents) >= maxDiscoveryCacheEntries {
+		for k := range s.resourceContents {
+			delete(s.resourceContents, k)
+			break
+		}
+	}
 	clone := *result
 	clone.Contents = append([]EmbeddedResource(nil), result.Contents...)
 	s.resourceContents[uri] = &clone
@@ -778,6 +818,12 @@ func (s *discoveryState) storePrompt(key string, result *PromptResult) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.promptResults[key]; !exists && len(s.promptResults) >= maxDiscoveryCacheEntries {
+		for k := range s.promptResults {
+			delete(s.promptResults, k)
+			break
+		}
+	}
 	clone := *result
 	clone.Messages = append([]PromptMessage(nil), result.Messages...)
 	s.promptResults[key] = &clone

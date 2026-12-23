@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -77,52 +78,57 @@ func ExplicitInvocation(item Skill, args string) string {
 // for skills loaded from filesystem roots.
 func ExplicitInvocationChecked(item Skill, args string) (string, error) {
 	var b strings.Builder
-	body, err := readSkillBody(item)
+	body, _, err := readSkillBodyWithDiagnostics(item)
 	if err != nil {
-		if item.rootDir != "" {
-			return "", err
-		}
-		body = strings.TrimSpace(item.Body)
+		return "", err
 	}
 	b.WriteString(`<skill name="` + escapeXML(item.Name) + `" path="` + escapeXML(item.FilePath) + `" base_dir="` + escapeXML(item.BaseDir) + `">` + "\n")
-	b.WriteString(body)
+	b.WriteString(sanitizeSkillContent(body))
 	b.WriteString("\n</skill>")
 	args = strings.TrimSpace(args)
 	if args != "" {
 		b.WriteString("\n\nUser: ")
-		b.WriteString(args)
+		b.WriteString(sanitizeSkillContent(args))
 	}
 	return b.String(), nil
 }
 
 // ActivePrompt expands selected skills into a system-facing instruction block.
 func ActivePrompt(skills []Skill) string {
+	prompt, _ := ActivePromptChecked(skills)
+	return prompt
+}
+
+// ActivePromptChecked expands selected skills while returning the first
+// containment or read error instead of silently dropping it.
+func ActivePromptChecked(skills []Skill) (string, error) {
 	if len(skills) == 0 {
-		return ""
+		return "", nil
 	}
 	var b strings.Builder
+	var firstErr error
 	wrote := 0
 	for _, item := range skills {
-		body, err := readSkillBody(item)
+		body, _, err := readSkillBodyWithDiagnostics(item)
 		if err != nil {
-			if item.rootDir != "" {
-				continue
+			if firstErr == nil {
+				firstErr = err
 			}
-			body = strings.TrimSpace(item.Body)
+			continue
 		}
 		if wrote == 0 {
 			b.WriteString("<active_skills>\n")
 		}
 		wrote++
 		b.WriteString("  <skill name=\"" + escapeXML(item.Name) + "\" path=\"" + escapeXML(item.FilePath) + "\" base_dir=\"" + escapeXML(item.BaseDir) + "\">\n")
-		b.WriteString(body)
+		b.WriteString(sanitizeSkillContent(body))
 		b.WriteString("\n  </skill>\n")
 	}
 	if wrote == 0 {
-		return ""
+		return "", firstErr
 	}
 	b.WriteString("</active_skills>")
-	return b.String()
+	return b.String(), firstErr
 }
 
 // ParseCommand returns the skill command if input starts with /skill:NAME.
@@ -220,13 +226,14 @@ func LoadPath(path string) ([]Skill, []Diagnostic, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := withinResolvedRoot(path, realDir); err != nil {
+		realFile, err := withinResolvedRoot(path, realDir)
+		if err != nil {
 			return nil, []Diagnostic{{
 				Path:    path,
 				Message: "skill file escapes skill directory via symlink; skipping",
 			}}, nil
 		}
-		item, diagnostics, err := loadSkillFile(path)
+		item, diagnostics, err := loadSkillFile(realFile)
 		if err != nil {
 			return nil, diagnostics, err
 		}
@@ -244,7 +251,8 @@ func withinResolvedRoot(target, realRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if realTarget != realRoot && !strings.HasPrefix(realTarget, realRoot+string(filepath.Separator)) {
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("skill path %q resolves outside skill root %q", target, realRoot)
 	}
 	return realTarget, nil
@@ -266,23 +274,25 @@ func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
 	var diagnostics []Diagnostic
 	var walk func(string) error
 	walk = func(dir string) error {
-		if _, err := withinResolvedRoot(dir, realRoot); err != nil {
+		realDir, err := withinResolvedRoot(dir, realRoot)
+		if err != nil {
 			diagnostics = append(diagnostics, Diagnostic{
 				Path:    dir,
 				Message: "skill directory escapes skill root via symlink; skipping",
 			})
 			return nil
 		}
-		skillFile := filepath.Join(dir, "SKILL.md")
+		skillFile := filepath.Join(realDir, "SKILL.md")
 		if info, err := os.Stat(skillFile); err == nil && !info.IsDir() {
-			if _, err := withinResolvedRoot(skillFile, realRoot); err != nil {
+			realFile, err := withinResolvedRoot(skillFile, realRoot)
+			if err != nil {
 				diagnostics = append(diagnostics, Diagnostic{
 					Path:    skillFile,
 					Message: "skill file escapes skill root via symlink; skipping",
 				})
 				return nil
 			}
-			item, diags, loadErr := loadSkillFile(skillFile)
+			item, diags, loadErr := loadSkillFile(realFile)
 			diagnostics = append(diagnostics, diags...)
 			if loadErr != nil {
 				return loadErr
@@ -293,7 +303,7 @@ func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
 			}
 			return nil
 		}
-		entries, err := os.ReadDir(dir)
+		entries, err := os.ReadDir(realDir)
 		if err != nil {
 			return err
 		}
@@ -304,7 +314,7 @@ func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
 			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
-			if err := walk(filepath.Join(dir, entry.Name())); err != nil {
+			if err := walk(filepath.Join(realDir, entry.Name())); err != nil {
 				return err
 			}
 		}
@@ -314,6 +324,15 @@ func loadSkillsFromDir(root string) ([]Skill, []Diagnostic, error) {
 		return out, diagnostics, err
 	}
 	return out, diagnostics, nil
+}
+
+var skillTagBreakoutPattern = regexp.MustCompile(`(?i)<(/?(?:skill|active_skills|available_skills)(?:[\s>/]|$))`)
+
+// sanitizeSkillContent neutralizes XML tag-breakout sequences inside <skill> /
+// <active_skills> blocks while preserving ordinary markdown syntax.
+func sanitizeSkillContent(value string) string {
+	sanitized := skillTagBreakoutPattern.ReplaceAllString(value, "&lt;$1")
+	return strings.ReplaceAll(sanitized, "</", "&lt;/")
 }
 
 func escapeXML(value string) string {

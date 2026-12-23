@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/covoyage/covonaut/tui"
+	"github.com/covoyage/covonaut/tui/component"
 	core "github.com/covoyage/covonaut/tui/core"
 	"github.com/covoyage/covonaut/tui/terminal"
 	"github.com/covoyage/covonaut/tui/theme"
-	"github.com/covoyage/covonaut/tui/component"
-	"github.com/covoyage/covonaut/tui"
 )
 
 // ---------------------------------------------------------------------------
@@ -26,9 +26,9 @@ import (
 // ---------------------------------------------------------------------------
 
 type chatHistory struct {
-	mu       sync.RWMutex
-	entries  []core.Component
-	app      *tui.TUI
+	mu      sync.RWMutex
+	entries []core.Component
+	app     *tui.TUI
 }
 
 func newChatHistory(app *tui.TUI) *chatHistory {

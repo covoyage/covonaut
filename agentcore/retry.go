@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"errors"
+	"math"
 	"math/rand"
 	"regexp"
 	"strings"
@@ -74,7 +75,7 @@ func normalizeForLoopDetection(s string) string {
 	s = whitespaceCollapsePattern.ReplaceAllString(s, " ")
 	s = repetitionLeadInPattern.ReplaceAllString(s, "")
 	if len(s) > 200 {
-		s = s[:200]
+		s = truncateUTF8(s, 200)
 	}
 	return s
 }
@@ -175,6 +176,7 @@ func IsContextOverflowError(err error) bool {
 // when many clients retry in lockstep (e.g. after a shared rate limit or
 // outage clears).
 func retryDelay(attempt int64, cfg *RetryConfig) time.Duration {
+	const maxDurationMs = int64(math.MaxInt64 / int64(time.Millisecond))
 	base := cfg.BaseDelayMs
 	if base <= 0 {
 		base = 1000
@@ -183,13 +185,19 @@ func retryDelay(attempt int64, cfg *RetryConfig) time.Duration {
 	if maxD <= 0 {
 		maxD = 30000
 	}
+	if maxD > maxDurationMs {
+		maxD = maxDurationMs
+	}
 	delay := base
+	if delay > maxD {
+		delay = maxD
+	}
 	for i := int64(0); i < attempt-1; i++ {
-		delay *= 2
-		if delay > maxD {
+		if delay >= maxD || delay > maxD/2 {
 			delay = maxD
 			break
 		}
+		delay *= 2
 	}
 	return time.Duration(delay) * time.Millisecond
 }
@@ -201,6 +209,9 @@ func retryDelay(attempt int64, cfg *RetryConfig) time.Duration {
 func applyFullJitter(delay time.Duration) time.Duration {
 	if delay <= 0 {
 		return delay
+	}
+	if delay == math.MaxInt64 {
+		return time.Duration(rand.Int63())
 	}
 	return time.Duration(rand.Int63n(int64(delay) + 1))
 }

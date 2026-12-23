@@ -84,6 +84,21 @@ func NewMemoryCheckpointSaver() *MemoryCheckpointSaver {
 	return &MemoryCheckpointSaver{byThread: make(map[string][]memoryCP)}
 }
 
+func cloneStateSnapshot(snap StateSnapshot) StateSnapshot {
+	cp := snap
+	if snap.Messages != nil {
+		cp.Messages = cloneStateMessages(snap.Messages)
+	}
+	if snap.InterruptReason != nil {
+		ir := *snap.InterruptReason
+		if ir.Data != nil {
+			ir.Data = deepCopyMap(ir.Data)
+		}
+		cp.InterruptReason = &ir
+	}
+	return cp
+}
+
 func (m *MemoryCheckpointSaver) Append(ctx context.Context, threadID string, snap StateSnapshot) (int64, error) {
 	if threadID == "" {
 		threadID = "default"
@@ -97,12 +112,14 @@ func (m *MemoryCheckpointSaver) Append(ctx context.Context, threadID string, sna
 	defer m.mu.Unlock()
 	m.nextSeq++
 	seq := m.nextSeq
-	sl := m.byThread[threadID]
-	sl = append(sl, memoryCP{Seq: seq, Snap: snap})
+	sl := append(m.byThread[threadID], memoryCP{Seq: seq, Snap: cloneStateSnapshot(snap)})
 
-	// Evict oldest checkpoints if limit is set.
+	// Evict oldest checkpoints into a fresh backing array so evicted snapshots
+	// can be garbage collected.
 	if m.MaxCheckpointsPerThread > 0 && len(sl) > m.MaxCheckpointsPerThread {
-		sl = sl[len(sl)-m.MaxCheckpointsPerThread:]
+		kept := make([]memoryCP, m.MaxCheckpointsPerThread)
+		copy(kept, sl[len(sl)-m.MaxCheckpointsPerThread:])
+		sl = kept
 	}
 
 	m.byThread[threadID] = sl
@@ -125,7 +142,7 @@ func (m *MemoryCheckpointSaver) Latest(ctx context.Context, threadID string) (St
 		return StateSnapshot{}, 0, fmt.Errorf("checkpoint: no snapshots for thread %q", threadID)
 	}
 	last := sl[len(sl)-1]
-	return last.Snap, last.Seq, nil
+	return cloneStateSnapshot(last.Snap), last.Seq, nil
 }
 
 // All returns every checkpoint for threadID (oldest first). For debugging/tests.
@@ -138,7 +155,7 @@ func (m *MemoryCheckpointSaver) All(threadID string) []StateSnapshot {
 	sl := m.byThread[threadID]
 	out := make([]StateSnapshot, len(sl))
 	for i, e := range sl {
-		out[i] = e.Snap
+		out[i] = cloneStateSnapshot(e.Snap)
 	}
 	return out
 }

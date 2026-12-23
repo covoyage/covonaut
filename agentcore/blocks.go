@@ -97,7 +97,7 @@ func MessageTextBody(m Message) string {
 	if m.Content != "" {
 		b.WriteString(m.Content)
 	}
-	textBlocksMirrorContent := textBlockContent(m.Blocks) == m.Content
+	textBlocksMirrorContent := mirrorsTextBlocks(m)
 	for _, bl := range m.Blocks {
 		switch bl.Kind {
 		case BlockKindText:
@@ -175,7 +175,7 @@ func MessageCollapseForLLM(m Message, includeThinking bool) Message {
 	if m.Content != "" {
 		b.WriteString(m.Content)
 	}
-	textBlocksMirrorContent := textBlockContent(m.Blocks) == m.Content
+	textBlocksMirrorContent := mirrorsTextBlocks(m)
 	for _, bl := range m.Blocks {
 		switch bl.Kind {
 		case BlockKindText:

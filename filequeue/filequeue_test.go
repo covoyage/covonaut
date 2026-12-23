@@ -173,3 +173,77 @@ func TestQueueEntryReleasedUnderConcurrency(t *testing.T) {
 		t.Fatalf("expected queues map to be empty after all concurrent users finish, got %d entries", n)
 	}
 }
+
+func TestWithFilePanicReleasesLockAndEntry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "panic.txt")
+	fmq := New()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic")
+			}
+		}()
+		_ = fmq.WithFile(path, func() error {
+			panic("boom")
+		})
+	}()
+
+	fmq.mu.Lock()
+	n := len(fmq.queues)
+	fmq.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected queues map empty after panic, got %d", n)
+	}
+
+	called := false
+	if err := fmq.WithFile(path, func() error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("WithFile after panic: %v", err)
+	}
+	if !called {
+		t.Fatal("lock was not released after panic")
+	}
+}
+
+func TestResolveKeyDanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "missing.txt")
+	link := filepath.Join(dir, "dangling.txt")
+	if err := os.Symlink("missing.txt", link); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := resolveKey(link), resolveKey(target); got != want {
+		t.Fatalf("dangling symlink key %q != target key %q", got, want)
+	}
+}
+
+func TestWriteFileSafePreservesModeAndSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.txt")
+	link := filepath.Join(dir, "link.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.txt", link); err != nil {
+		t.Fatal(err)
+	}
+
+	fmq := New()
+	if err := fmq.WriteFileSafe(link, []byte("new"), 0o644); err != nil {
+		t.Fatalf("WriteFileSafe: %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink to be preserved, fi=%v err=%v", fi, err)
+	}
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected target mode 0600 preserved, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "new" {
+		t.Fatalf("target data = %q err=%v", data, err)
+	}
+}

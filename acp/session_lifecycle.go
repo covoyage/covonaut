@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -267,7 +266,7 @@ func (sm *SessionManager) ForkSessionWithOptions(ctx context.Context, id, cwd st
 	// ownership of every state field, including the interrupt reason.
 	copyState := agentcore.NewState()
 	copyState.Restore(source.Agent.Core().State().Snapshot())
-	newID := fmt.Sprintf("%d", time.Now().UnixNano())
+	newID := randomSessionID()
 	agent, err := factory.ForkAgentWithOptions(ctx, newID, source.CWD, source.Model, source.Mode, options, copyState.Snapshot())
 	if err != nil {
 		return nil, fmt.Errorf("fork session: %w", err)

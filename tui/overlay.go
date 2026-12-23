@@ -312,7 +312,6 @@ func dimBackgroundRows(base []core.Row, cols, rows, oRow, oCol, oW, oH int64) []
 	return base
 }
 
-
 // applyDimToRow adds the dim attribute and a dark glass background to cells
 // in the column range [start, end) of row. If row is Raw it is left as-is
 // (dim doesn't compose cleanly with opaque content).

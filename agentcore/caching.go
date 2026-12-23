@@ -88,6 +88,11 @@ func (e *PromptCachingExtension) TransformContext(_ context.Context, msgs []Mess
 	}
 
 	used := 0
+	for i := range out {
+		if out[i].CacheControl != nil {
+			used++
+		}
+	}
 	max := e.MaxBreakpoints
 
 	if e.CacheSystemPrompt && used < max {

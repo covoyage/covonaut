@@ -771,6 +771,7 @@ func TestA2AV1RESTFullParityCRUDListAndExtendedCard(t *testing.T) {
 	handler := newMockHandler()
 	srv := NewServer(handler,
 		WithAllowPrivateV1PushTargets(true),
+		WithAuth(AuthConfig{APIKey: "secret"}),
 		WithExtendedAgentCard(V1AgentCard{
 			Name:        "extended-rest-agent",
 			Description: "Extended details",
@@ -780,7 +781,7 @@ func TestA2AV1RESTFullParityCRUDListAndExtendedCard(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	client := NewClient(ts.URL+"/rest", WithRESTTransport()).V1()
+	client := NewClient(ts.URL+"/rest", WithRESTTransport(), WithAPIKey("secret")).V1()
 	ctx := context.Background()
 
 	// 1. SendMessage via REST

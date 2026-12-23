@@ -17,7 +17,7 @@ import (
 // recordingComponent captures every Msg its Update receives into a slice.
 // Returning a Cmd from Update is supported via the nextCmd field.
 type recordingComponent struct {
-	mu      sync.Mutex
+	mu       sync.Mutex
 	received []core.Msg
 	nextCmd  core.Cmd
 }

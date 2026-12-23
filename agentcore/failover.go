@@ -51,16 +51,18 @@ func (c *ModelFailoverConfig) target(ctx context.Context, failure ModelFailoverC
 	if c.SelectTarget != nil {
 		return c.SelectTarget(ctx, failure)
 	}
-	start := 0
 	if failure.LastTarget.Name != "" {
 		for i, target := range c.Targets {
 			if target.Name == failure.LastTarget.Name {
-				start = i + 1
-				break
+				next := i + 1
+				if next >= len(c.Targets) {
+					return ModelTarget{}, nil
+				}
+				return c.Targets[next], nil
 			}
 		}
 	}
-	index := start + failure.Attempt - 1
+	index := failure.Attempt - 1
 	if index < 0 || index >= len(c.Targets) {
 		return ModelTarget{}, nil
 	}

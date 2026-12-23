@@ -2,16 +2,20 @@ package agui
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
 )
+
+const defaultMaxRequestBodyBytes int64 = 4 << 20 // 4 MiB
 
 // ClientToolHandler handles execution of frontend-declared tools passed in
 // RunAgentInput.Tools. When nil, client-declared tools return a structured
@@ -22,10 +26,34 @@ type Handler struct {
 	mu                sync.RWMutex
 	config            agentcore.Config
 	clientToolHandler ClientToolHandler
+	maxBodyBytes      int64
 }
 
 func NewHandler(cfg agentcore.Config) *Handler {
-	return &Handler{config: cfg}
+	return &Handler{
+		config:       cfg,
+		maxBodyBytes: defaultMaxRequestBodyBytes,
+	}
+}
+
+// SetMaxBodyBytes overrides the maximum accepted request body size in bytes.
+// Values <= 0 reset it to the default (4 MiB).
+func (h *Handler) SetMaxBodyBytes(n int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n <= 0 {
+		n = defaultMaxRequestBodyBytes
+	}
+	h.maxBodyBytes = n
+}
+
+func (h *Handler) maxRequestBodyBytes() int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.maxBodyBytes <= 0 {
+		return defaultMaxRequestBodyBytes
+	}
+	return h.maxBodyBytes
 }
 
 func (h *Handler) SetClientToolHandler(fn ClientToolHandler) {
@@ -69,7 +97,7 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 	var input RunAgentInput
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxRequestBodyBytes())).Decode(&input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
@@ -90,6 +118,39 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		runID = generateID("run")
 	}
 
+	var message string
+	if len(input.Messages) > 0 {
+		last := input.Messages[len(input.Messages)-1]
+		if last.Role == MessageRoleUser {
+			message = last.Content
+		}
+	}
+	if message == "" {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		_ = writeSSE(w, flusher, string(EventRunError), RunErrorEvent{
+			BaseEvent: baseEvent(EventRunError, time.Now()),
+			ThreadID:  threadID,
+			RunID:     runID,
+			Message:   "no user message provided",
+		})
+		return
+	}
+
+	if cfg.Provider == nil {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		_ = writeSSE(w, flusher, string(EventRunError), RunErrorEvent{
+			BaseEvent: baseEvent(EventRunError, time.Now()),
+			ThreadID:  threadID,
+			RunID:     runID,
+			Message:   "no provider configured",
+		})
+		return
+	}
+
 	// Load agent BEFORE writing SSE headers so load failures return clean HTTP
 	// 500 JSON rather than corrupting an already-started SSE stream.
 	callCfg := callConfigFromInput(input)
@@ -108,19 +169,36 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
+	var mu sync.Mutex
+	streamBroken := false
+	emitSSE := func(eventType string, data any) {
+		if streamBroken {
+			return
+		}
+		if err := writeSSE(w, flusher, eventType, data); err != nil {
+			log.Printf("agui: SSE write error (event=%s): %v", eventType, err)
+			streamBroken = true
+		}
+	}
+
 	existingMsgs := agent.State().Messages()
-	if len(existingMsgs) > 0 {
+	visibleMsgs := filterOutSystemMessages(existingMsgs)
+	if len(visibleMsgs) > 0 {
 		snapshot := MessagesSnapshotEvent{
 			BaseEvent: baseEvent(EventMessagesSnapshot, time.Now()),
-			Messages:  MessagesFromAgent(existingMsgs),
+			Messages:  MessagesFromAgent(visibleMsgs),
 		}
-		writeSSE(w, flusher, string(EventMessagesSnapshot), snapshot)
+		mu.Lock()
+		emitSSE(string(EventMessagesSnapshot), snapshot)
+		mu.Unlock()
 	}
 
 	converter := NewConverterWithParent(threadID, runID, input.ParentRunID)
 
 	if input.State != nil {
-		writeSSE(w, flusher, string(EventStateSnapshot), converter.StateSnapshot(time.Now(), input.State))
+		mu.Lock()
+		emitSSE(string(EventStateSnapshot), converter.StateSnapshot(time.Now(), input.State))
+		mu.Unlock()
 	}
 
 	// Hydrate prior stateless conversation history from input.Messages when the
@@ -131,7 +209,8 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Inject AG-UI Context entries so frontend-supplied context reaches the model.
+	// Inject AG-UI Context entries as user role so frontend input cannot
+	// inject system-level instructions.
 	if len(input.Context) > 0 {
 		var sb strings.Builder
 		sb.WriteString("Client context:\n")
@@ -144,7 +223,7 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		}
 		if ctxText := strings.TrimSpace(sb.String()); ctxText != "Client context:" {
 			agent.State().AddMessage(agentcore.Message{
-				Role:    agentcore.RoleSystem,
+				Role:    agentcore.RoleUser,
 				Name:    "agui_context",
 				Content: ctxText,
 			})
@@ -163,7 +242,8 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			agent.Steer(agentcore.Message{
-				Role:    agentcore.RoleSystem,
+				Role:    agentcore.RoleUser,
+				Name:    "agui_resume",
 				Content: content,
 			})
 		}
@@ -173,7 +253,6 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 	// and reused across requests; without unregister, this closure would
 	// leak onto the agent and keep writing to this dead ResponseWriter on
 	// subsequent requests.
-	var mu sync.Mutex
 	terminalSent := false
 	unregister := agent.OnAll(func(e agentcore.Event) {
 		mu.Lock()
@@ -184,41 +263,19 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 			if evtType == string(EventRunError) || evtType == string(EventRunFinished) {
 				terminalSent = true
 			}
-			writeSSE(w, flusher, evtType, agEv)
+			emitSSE(evtType, agEv)
 		}
 	})
 	defer unregister()
 
-	var message string
-	if len(input.Messages) > 0 {
-		last := input.Messages[len(input.Messages)-1]
-		if last.Role == MessageRoleUser {
-			message = last.Content
-		}
-	}
-	if message == "" {
-		writeSSE(w, flusher, string(EventRunError), RunErrorEvent{
-			BaseEvent: baseEvent(EventRunError, time.Now()),
-			ThreadID:  threadID,
-			RunID:     runID,
-			Message:   "no user message provided",
-		})
-		return
-	}
-
-	if cfg.Provider == nil {
-		writeSSE(w, flusher, string(EventRunError), RunErrorEvent{
-			BaseEvent: baseEvent(EventRunError, time.Now()),
-			ThreadID:  threadID,
-			RunID:     runID,
-			Message:   "no provider configured",
-		})
-		return
-	}
-
 	_, runErr := agent.Run(r.Context(), message)
 	if threadID != "" && cfg.Store != nil {
-		_ = agent.SaveState(r.Context(), threadID)
+		if saveErr := agent.SaveState(r.Context(), threadID); saveErr != nil {
+			log.Printf("agui: SaveState failed (thread=%s): %v", threadID, saveErr)
+			if runErr == nil {
+				runErr = saveErr
+			}
+		}
 	}
 
 	if runErr != nil {
@@ -226,12 +283,26 @@ func (h *Handler) handleRun(w http.ResponseWriter, r *http.Request) {
 		defer mu.Unlock()
 		for _, agEv := range converter.closeAll(time.Now()) {
 			evtType := extractEventType(agEv)
-			writeSSE(w, flusher, evtType, agEv)
+			emitSSE(evtType, agEv)
 		}
 		if !terminalSent {
-			writeSSE(w, flusher, string(EventRunError), converter.RunError(time.Now(), runErr))
+			emitSSE(string(EventRunError), converter.RunError(time.Now(), runErr))
 		}
 	}
+}
+
+func filterOutSystemMessages(msgs []agentcore.Message) []agentcore.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var out []agentcore.Message
+	for _, m := range msgs {
+		if m.Role == agentcore.RoleSystem {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func hasConversationMessages(msgs []agentcore.Message) bool {
@@ -313,16 +384,22 @@ func (t threadConfigProvider) GetThreadConfig(ctx context.Context, threadID stri
 	return t.inner.GetThreadConfig(ctx, threadID)
 }
 
-func writeSSE(w http.ResponseWriter, flusher http.Flusher, eventType string, data any) {
-	payload, _ := json.Marshal(data)
-	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, payload)
+func writeSSE(w http.ResponseWriter, flusher http.Flusher, eventType string, data any) error {
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, payload); err != nil {
+		return err
+	}
 	flusher.Flush()
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func extractEventType(ev any) string {
@@ -335,9 +412,10 @@ func extractEventType(ev any) string {
 	return string(EventCustom)
 }
 
-var idCounter atomic.Uint64
-
 func generateID(prefix string) string {
-	n := idCounter.Add(1)
-	return fmt.Sprintf("%s_%d", prefix, n)
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + "_" + hex.EncodeToString(b[:])
 }

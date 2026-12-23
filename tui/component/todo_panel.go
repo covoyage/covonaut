@@ -20,44 +20,44 @@ type TodoItem struct {
 
 // TodoPanel is a visual TODO list panel.
 type TodoPanel struct {
-	mu            sync.RWMutex
-	items         []TodoItem
-	selected      int
-	dataProvider  func() []TodoItem
-	theme         TodoPanelTheme
-	width         int64
-	height        int64
-	km            *terminal.KeybindingsManager
-	onToggle      func(TodoItem)
-	onInvalidate  func()
+	mu           sync.RWMutex
+	items        []TodoItem
+	selected     int
+	dataProvider func() []TodoItem
+	theme        TodoPanelTheme
+	width        int64
+	height       int64
+	km           *terminal.KeybindingsManager
+	onToggle     func(TodoItem)
+	onInvalidate func()
 }
 
 // TodoPanelTheme customizes the panel appearance.
 type TodoPanelTheme struct {
-	Title         string
-	HeaderStyle   theme.Style
-	ItemStyle     theme.Style
-	SelectedStyle theme.Style
-	PendingStyle  theme.Style
+	Title           string
+	HeaderStyle     theme.Style
+	ItemStyle       theme.Style
+	SelectedStyle   theme.Style
+	PendingStyle    theme.Style
 	InProgressStyle theme.Style
-	CompletedStyle theme.Style
-	CancelledStyle theme.Style
-	DimStyle      theme.Style
+	CompletedStyle  theme.Style
+	CancelledStyle  theme.Style
+	DimStyle        theme.Style
 }
 
 // DefaultTodoPanelTheme returns the default theme.
 func DefaultTodoPanelTheme() TodoPanelTheme {
 	pal := theme.CurrentPalette()
 	return TodoPanelTheme{
-		Title:         "TODO (↑↓ navigate, Space/Enter toggle, Esc close)",
-		HeaderStyle:   pal.Accent,
-		ItemStyle:     pal.Assistant,
-		SelectedStyle: pal.SelectHighlight,
-		PendingStyle:  pal.Assistant,
+		Title:           "TODO (↑↓ navigate, Space/Enter toggle, Esc close)",
+		HeaderStyle:     pal.Accent,
+		ItemStyle:       pal.Assistant,
+		SelectedStyle:   pal.SelectHighlight,
+		PendingStyle:    pal.Assistant,
 		InProgressStyle: pal.Accent,
-		CompletedStyle: pal.Success,
-		CancelledStyle: pal.Dim,
-		DimStyle:      pal.Dim,
+		CompletedStyle:  pal.Success,
+		CancelledStyle:  pal.Dim,
+		DimStyle:        pal.Dim,
 	}
 }
 
@@ -214,10 +214,16 @@ func (t *TodoPanel) toggleSelected() {
 	// 锁外触发回调（回调可能再访问本面板，避免持锁调外部接口）。
 	toggle(item)
 
-	// 写锁内 reload：dataProvider() 的结果直接覆盖 t.items。
+	t.mu.RLock()
+	provider := t.dataProvider
+	t.mu.RUnlock()
+	var items []TodoItem
+	if provider != nil {
+		items = provider()
+	}
 	t.mu.Lock()
-	if t.dataProvider != nil {
-		t.items = t.dataProvider()
+	if provider != nil {
+		t.items = items
 	}
 	t.clampSelectedLocked()
 	invalidate := t.onInvalidate
@@ -253,8 +259,8 @@ func (t *TodoPanel) Render(width int64) []string {
 	lines = append(lines, "")
 
 	// Available content width after prefix/subfix.
-	const prefixW = 2 // "▸ " / "  " before each line
-	iconW := int64(2) // icon + trailing space
+	const prefixW = 2             // "▸ " / "  " before each line
+	iconW := int64(2)             // icon + trailing space
 	spareW := prefixW + iconW + 3 // "▸ ○ …" roughly
 
 	for idx, item := range t.items {

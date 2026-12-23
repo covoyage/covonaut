@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,9 +10,84 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/covoyage/covonaut/agentcore"
 )
+
+// headTailBuffer bounds captured output during execution while retaining the
+// beginning and end of oversized streams.
+type headTailBuffer struct {
+	headMax   int
+	tailMax   int
+	head      []byte
+	tail      []byte
+	truncated bool
+}
+
+func newHeadTailBuffer(totalMax int) *headTailBuffer {
+	if totalMax <= 0 {
+		totalMax = 50 * 1024
+	}
+	headMax := totalMax / 2
+	tailMax := totalMax - headMax
+	return &headTailBuffer{headMax: headMax, tailMax: tailMax}
+}
+
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if len(b.head) < b.headMax {
+		rem := b.headMax - len(b.head)
+		if len(p) <= rem {
+			b.head = append(b.head, p...)
+			return origLen, nil
+		}
+		b.head = append(b.head, p[:rem]...)
+		p = p[rem:]
+	}
+	if len(p) == 0 {
+		return origLen, nil
+	}
+	if len(p) >= b.tailMax {
+		b.truncated = true
+		b.tail = append(b.tail[:0], p[len(p)-b.tailMax:]...)
+		return origLen, nil
+	}
+	b.tail = append(b.tail, p...)
+	if len(b.tail) > b.tailMax {
+		b.truncated = true
+		excess := len(b.tail) - b.tailMax
+		b.tail = append([]byte(nil), b.tail[excess:]...)
+	}
+	return origLen, nil
+}
+
+func (b *headTailBuffer) String(marker string) string {
+	if !b.truncated {
+		return string(b.head) + string(b.tail)
+	}
+	head := trimValidUTF8End(string(b.head))
+	tail := string(trimLeadingUTF8Continuation(b.tail))
+	return head + marker + tail
+}
+
+func trimValidUTF8End(s string) string {
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 
@@ -208,10 +282,13 @@ func NewExecuteCodeTool(cfg *ExecuteCodeToolConfig) *agentcore.Tool {
 			}
 			cmd.Env = cleanEnv
 
-			var stdout, stderr bytes.Buffer
+			maxStdoutBytes := int(cfg.MaxOutputBytes)
+			const maxStderrBytes = 10 * 1024
+			stdout := newHeadTailBuffer(maxStdoutBytes)
+			stderr := &limitedBuffer{limit: maxStderrBytes}
 			cmd.Stdin = nil // prevent subprocess from consuming TUI stdin
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
+			cmd.Stdout = stdout
+			cmd.Stderr = stderr
 
 			start := time.Now()
 			runErr := cmd.Run()
@@ -235,25 +312,23 @@ func NewExecuteCodeTool(cfg *ExecuteCodeToolConfig) *agentcore.Tool {
 				result["status"] = "success"
 			}
 
-			stdoutStr := stdout.String()
+			stdoutMarker := fmt.Sprintf("\n\n... [output truncated at %d bytes] ...\n\n", cfg.MaxOutputBytes)
+			stdoutStr := stdout.String(stdoutMarker)
 			stderrStr := stderr.String()
 
 			// Strip ANSI escape sequences to prevent terminal corruption.
 			stdoutStr = ansiEscapeRe.ReplaceAllString(stdoutStr, "")
 			stderrStr = ansiEscapeRe.ReplaceAllString(stderrStr, "")
 
-			if int64(len(stdoutStr)) > cfg.MaxOutputBytes {
+			if int64(len(stdoutStr)) > cfg.MaxOutputBytes && !stdout.truncated {
 				keep := int(cfg.MaxOutputBytes) / 2
-				stdoutStr = stdoutStr[:keep] +
-					fmt.Sprintf("\n\n... [output truncated at %d bytes] ...\n\n", cfg.MaxOutputBytes) +
-					stdoutStr[len(stdoutStr)-keep:]
+				stdoutStr = truncateUTF8Prefix(stdoutStr, keep) +
+					stdoutMarker +
+					truncateStringToBytesFromEnd(stdoutStr, keep)
 			}
 
 			result["output"] = stdoutStr
 			if stderrStr != "" {
-				if int64(len(stderrStr)) > 10*1024 {
-					stderrStr = stderrStr[:10*1024] + fmt.Sprintf("\n... [stderr truncated at 10KB] ...")
-				}
 				result["stderr"] = stderrStr
 			}
 

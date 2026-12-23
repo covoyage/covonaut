@@ -3,6 +3,7 @@ package agentcore
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,9 @@ func ValidateJSON(schema map[string]any, raw string) error {
 func ValidateToolArguments(tool *Tool, arguments string) error {
 	if tool.Parameters == nil {
 		return nil
+	}
+	if strings.TrimSpace(arguments) == "" {
+		arguments = "{}"
 	}
 
 	var args map[string]any
@@ -281,8 +285,16 @@ func validateValue(schema map[string]any, value any, path string) error {
 			return fmt.Errorf("%s: expected boolean, got %T", path, value)
 		}
 	case "array":
-		if _, ok := value.([]any); !ok {
+		arr, ok := value.([]any)
+		if !ok {
 			return fmt.Errorf("%s: expected array, got %T", path, value)
+		}
+		if itemsSchema, ok := schema["items"].(map[string]any); ok {
+			for i, item := range arr {
+				if err := validateValue(itemsSchema, item, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
 		}
 	case "object":
 		obj, ok := value.(map[string]any)
@@ -304,9 +316,8 @@ func checkEnum(schema map[string]any, value any, path string) error {
 		return nil
 	}
 
-	valStr := fmt.Sprintf("%v", value)
 	for _, ev := range enumList {
-		if fmt.Sprintf("%v", ev) == valStr {
+		if reflect.DeepEqual(ev, value) {
 			return nil
 		}
 	}

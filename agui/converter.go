@@ -212,7 +212,8 @@ func MessagesToAgent(msgs []Message) []agentcore.Message {
 		case MessageRoleAssistant:
 			role = agentcore.RoleAssistant
 		case MessageRoleSystem, MessageRoleDeveloper:
-			role = agentcore.RoleSystem
+			// Never let client-supplied messages inject system/developer instructions.
+			role = agentcore.RoleUser
 		case MessageRoleTool:
 			role = agentcore.RoleTool
 		default:
@@ -312,9 +313,17 @@ func (c *Converter) Convert(e agentcore.Event) []any {
 	case *agentcore.MessageResetEvent:
 		return c.convertMessageReset(ev.EventTime(), ev.AttemptID, ev.Reason)
 	case agentcore.ModelFailoverEvent:
-		return []any{CustomEvent{BaseEvent: baseEvent(EventCustom, ev.EventTime()), Name: "model_failover", Value: map[string]any{"attempt": ev.Attempt, "from": ev.From, "to": ev.To, "from_model": ev.FromModel, "to_model": ev.ToModel}}}
+		val := map[string]any{"attempt": ev.Attempt, "from": ev.From, "to": ev.To, "from_model": ev.FromModel, "to_model": ev.ToModel}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
+		return []any{CustomEvent{BaseEvent: baseEvent(EventCustom, ev.EventTime()), Name: "model_failover", Value: val}}
 	case *agentcore.ModelFailoverEvent:
-		return []any{CustomEvent{BaseEvent: baseEvent(EventCustom, ev.EventTime()), Name: "model_failover", Value: map[string]any{"attempt": ev.Attempt, "from": ev.From, "to": ev.To, "from_model": ev.FromModel, "to_model": ev.ToModel}}}
+		val := map[string]any{"attempt": ev.Attempt, "from": ev.From, "to": ev.To, "from_model": ev.FromModel, "to_model": ev.ToModel}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
+		return []any{CustomEvent{BaseEvent: baseEvent(EventCustom, ev.EventTime()), Name: "model_failover", Value: val}}
 
 	case agentcore.ToolCallStartEvent:
 		var events []any
@@ -370,27 +379,35 @@ func (c *Converter) Convert(e agentcore.Event) []any {
 	case agentcore.HandoffEndEvent:
 		var events []any
 		events = append(events, c.closeAll(ev.EventTime())...)
+		val := map[string]any{
+			"target_agent": ev.TargetAgent,
+			"output":       ev.Output,
+			"duration_ms":  ev.Duration.Milliseconds(),
+		}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
 		events = append(events, CustomEvent{
 			BaseEvent: baseEvent(EventCustom, ev.EventTime()),
 			Name:      "handoff_end",
-			Value: map[string]any{
-				"target_agent": ev.TargetAgent,
-				"output":       ev.Output,
-				"duration_ms":  ev.Duration.Milliseconds(),
-			},
+			Value:     val,
 		})
 		return events
 	case *agentcore.HandoffEndEvent:
 		var events []any
 		events = append(events, c.closeAll(ev.EventTime())...)
+		val := map[string]any{
+			"target_agent": ev.TargetAgent,
+			"output":       ev.Output,
+			"duration_ms":  ev.Duration.Milliseconds(),
+		}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
 		events = append(events, CustomEvent{
 			BaseEvent: baseEvent(EventCustom, ev.EventTime()),
 			Name:      "handoff_end",
-			Value: map[string]any{
-				"target_agent": ev.TargetAgent,
-				"output":       ev.Output,
-				"duration_ms":  ev.Duration.Milliseconds(),
-			},
+			Value:     val,
 		})
 		return events
 
@@ -451,37 +468,46 @@ func (c *Converter) Convert(e agentcore.Event) []any {
 	case agentcore.AutoRetryEvent:
 		var events []any
 		events = append(events, c.closeAll(ev.EventTime())...)
+		val := map[string]any{
+			"attempt":     ev.Attempt,
+			"max_retries": ev.MaxRetries,
+			"delay_ms":    ev.Delay.Milliseconds(),
+		}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
 		events = append(events, CustomEvent{
 			BaseEvent: baseEvent(EventCustom, ev.EventTime()),
 			Name:      "auto_retry",
-			Value: map[string]any{
-				"attempt":     ev.Attempt,
-				"max_retries": ev.MaxRetries,
-				"delay_ms":    ev.Delay.Milliseconds(),
-			},
+			Value:     val,
 		})
 		return events
 	case *agentcore.AutoRetryEvent:
 		var events []any
 		events = append(events, c.closeAll(ev.EventTime())...)
+		val := map[string]any{
+			"attempt":     ev.Attempt,
+			"max_retries": ev.MaxRetries,
+			"delay_ms":    ev.Delay.Milliseconds(),
+		}
+		if ev.Err != nil {
+			val["error"] = ev.Err.Error()
+		}
 		events = append(events, CustomEvent{
 			BaseEvent: baseEvent(EventCustom, ev.EventTime()),
 			Name:      "auto_retry",
-			Value: map[string]any{
-				"attempt":     ev.Attempt,
-				"max_retries": ev.MaxRetries,
-				"delay_ms":    ev.Delay.Milliseconds(),
-			},
+			Value:     val,
 		})
 		return events
 
 	default:
 		var events []any
-		events = append(events, c.closeAll(time.Now())...)
+		now := time.Now()
+		events = append(events, c.closeAll(now)...)
 		events = append(events, CustomEvent{
-			BaseEvent: baseEvent(EventCustom, time.Now()),
+			BaseEvent: baseEvent(EventCustom, now),
 			Name:      string(e.EventKind()),
-			Value:     e,
+			Value:     map[string]any{"event": string(e.EventKind())},
 		})
 		return events
 	}
@@ -643,9 +669,8 @@ func convertRole(r agentcore.Role) MessageRole {
 func CapabilitiesFromConfig(cfg agentcore.Config) AgentCapabilities {
 	caps := AgentCapabilities{
 		Identity: &IdentityCapabilities{
-			Name:        cfg.Name,
-			Type:        "covonaut",
-			Description: cfg.SystemPrompt,
+			Name: cfg.Name,
+			Type: "covonaut",
 		},
 		Transport: &TransportCapabilities{
 			Streaming: true,

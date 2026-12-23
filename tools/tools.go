@@ -110,9 +110,11 @@ func (c *ExtensionConfig) setDefaults() {
 
 // Extension is a covonaut Extension that registers built-in filesystem and shell tools.
 type Extension struct {
-	config         ExtensionConfig
-	tools          []*agentcore.Tool
-	browserManager *BrowserManager
+	config           ExtensionConfig
+	tools            []*agentcore.Tool
+	browserManager   *BrowserManager
+	processRegistry  *ProcessRegistry
+	terminalRegistry *terminalRegistry
 }
 
 // NewExtension creates a new built-in tools extension with the given configuration.
@@ -128,11 +130,22 @@ func (e *Extension) Name() string { return "builtin-tools" }
 func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 	cfg := e.config
 	cfg.Browser = nil
+	cfg.Terminal = nil
+	if cfg.Process == nil {
+		e.processRegistry = NewProcessRegistry()
+		cfg.Process = &ProcessToolConfig{
+			Operations: NewDefaultProcessOperations(e.processRegistry),
+		}
+	}
 	e.tools = BuildTools(cfg)
 	if e.config.Browser != nil {
 		browser, manager := newBrowserTool(e.config.Browser)
 		e.browserManager = manager
 		e.tools = append(e.tools, browser)
+	}
+	if e.config.Terminal != nil {
+		e.terminalRegistry = newTerminalRegistryWithDir(e.config.Terminal, e.config.WorkingDir)
+		e.tools = append(e.tools, buildTerminalTools(e.terminalRegistry)...)
 	}
 	agent.RegisterTools(e.tools...)
 	return nil
@@ -140,8 +153,33 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 
 // Dispose tears down the extension.
 func (e *Extension) Dispose() error {
+	closeCuaDriver()
 	if e.browserManager != nil {
-		e.browserManager.CloseAll()
+		e.browserManager.Close()
+	}
+	if e.terminalRegistry != nil {
+		e.terminalRegistry.CloseAll()
+	}
+	if e.processRegistry != nil {
+		for _, id := range e.processRegistry.List() {
+			if entry, ok := e.processRegistry.Get(id); ok {
+				entry.mu.Lock()
+				running := entry.Status == "running"
+				pid := entry.PID
+				entry.mu.Unlock()
+				if running && pid > 0 {
+					_ = terminateProcessTree(pid)
+					entry.mu.Lock()
+					entry.Status = "killed"
+					entry.ExitCode = -1
+					entry.mu.Unlock()
+				}
+			}
+		}
+		e.processRegistry.Cleanup(0)
+	}
+	if e.config.ComputerUse {
+		closeCuaDriver()
 	}
 	return nil
 }
@@ -197,7 +235,7 @@ func BuildTools(cfg ExtensionConfig) []*agentcore.Tool {
 	}
 
 	if cfg.Terminal != nil {
-		tools = append(tools, buildTerminalTools(newTerminalRegistry(cfg.Terminal))...)
+		tools = append(tools, buildTerminalTools(newTerminalRegistryWithDir(cfg.Terminal, cfg.WorkingDir))...)
 	}
 
 	return tools

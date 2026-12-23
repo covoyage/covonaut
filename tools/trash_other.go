@@ -3,12 +3,14 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
-func trashPathPlatform(abs string, info os.FileInfo) error {
+func trashPathPlatform(ctx context.Context, abs string, info os.FileInfo) error {
+	_ = ctx
 	_ = info
 	home, err := os.UserHomeDir()
 	if err != nil {

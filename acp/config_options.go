@@ -116,6 +116,7 @@ func (s *Server) applySelection(ctx context.Context, state *sessionState, kind, 
 	if err := rebuildSessionAgent(ctx, state.Agent, mode, model); err != nil {
 		return err
 	}
+	prevModel, prevMode, prevEffort := state.Model, state.Mode, state.Effort
 	state.Model, state.Mode = state.Agent.Model(), state.Agent.Mode()
 	if thinker, ok := state.Agent.(ThinkingAgent); ok {
 		effort := thinker.Effort()
@@ -125,6 +126,7 @@ func (s *Server) applySelection(ctx context.Context, state *sessionState, kind, 
 		}
 		if !valid {
 			if err := thinker.SetEffortContext(ctx, ""); err != nil {
+				state.Model, state.Mode, state.Effort = prevModel, prevMode, prevEffort
 				return fmt.Errorf("clear invalid thought level after model change: %w", err)
 			}
 		}

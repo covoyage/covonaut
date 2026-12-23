@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 )
@@ -258,24 +257,35 @@ func (e *Executor) coreExecute(ctx context.Context, tc ToolCall) (string, error)
 		return "", fmt.Errorf("tool %s execution failed: %w", tc.Name, err)
 	}
 
-	// Handle DualToolOutput for separate LLM/user content
+	// Handle DualToolOutput via out-of-band execution metadata so plain tool
+	// strings can never spoof dual outputs or collide with sentinel delimiters.
 	if dual, ok := result.(*DualToolOutput); ok {
+		text := dual.ForUser
 		if dual.ForLLM != "" {
-			return fmt.Sprintf("__dual__%s__|__%s__", dual.ForLLM, dual.ForUser), nil
+			text = dual.ForLLM
 		}
-		return dual.ForUser, nil
+		if meta, _ := ctx.Value(toolResultMetaKey{}).(*toolResultMeta); meta != nil {
+			meta.hasDual = true
+			meta.forLLM = dual.ForLLM
+			meta.forUser = dual.ForUser
+			meta.silent = dual.Silent
+			meta.rawText = text
+		}
+		return text, nil
 	}
 
-	// Handle BlockCarrier results: transport multimodal blocks through the
-	// string-typed middleware chain via sentinel encoding, decoded back into
-	// ToolResult.Blocks by Execute.
+	// Handle BlockCarrier via out-of-band execution metadata so multimodal
+	// blocks survive middleware without encoding sentinels into result text.
 	if carrier, ok := result.(BlockCarrier); ok {
+		text := carrier.ToolText()
 		if blocks := carrier.ToolBlocks(); len(blocks) > 0 {
-			if data, err := json.Marshal(blocks); err == nil {
-				return fmt.Sprintf("__blocks__%s__|__%s", data, carrier.ToolText()), nil
+			if meta, _ := ctx.Value(toolResultMetaKey{}).(*toolResultMeta); meta != nil {
+				meta.hasBlocks = true
+				meta.blocks = append([]ContentBlock(nil), blocks...)
+				meta.rawText = text
 			}
 		}
-		return carrier.ToolText(), nil
+		return text, nil
 	}
 
 	if str, ok := result.(string); ok {
@@ -287,6 +297,18 @@ func (e *Executor) coreExecute(ctx context.Context, tc ToolCall) (string, error)
 		return fmt.Sprintf("%v", result), nil
 	}
 	return string(data), nil
+}
+
+type toolResultMetaKey struct{}
+
+type toolResultMeta struct {
+	hasDual   bool
+	forLLM    string
+	forUser   string
+	silent    bool
+	hasBlocks bool
+	blocks    []ContentBlock
+	rawText   string
 }
 
 // Execute runs a single tool call: tool-before → global-before → middleware chain → global-after → tool-after.
@@ -312,6 +334,8 @@ func (e *Executor) Execute(ctx context.Context, tc ToolCall, state *AgentState) 
 	defer approval.close()
 	presentation := &toolPresentation{}
 	ctx = context.WithValue(ctx, toolPresentationKey{}, presentation)
+	meta := &toolResultMeta{}
+	ctx = context.WithValue(ctx, toolResultMetaKey{}, meta)
 
 	hc := &HookContext{
 		ToolName:  tc.Name,
@@ -352,27 +376,16 @@ func (e *Executor) Execute(ctx context.Context, tc ToolCall, state *AgentState) 
 		ToolDiffs:  cloneFileDiffs(presentation.diffs),
 	}
 
-	// Extract dual output if present
-	if strings.HasPrefix(result, "__dual__") {
-		if parts := strings.SplitN(result[8:], "__|__", 2); len(parts) == 2 {
-			tr.ForLLM = parts[0]
-			tr.ForUser = parts[1]
-			tr.Result = parts[0] // LLM sees ForLLM
+	if err == nil && meta.hasDual && result == meta.rawText {
+		tr.ForLLM = meta.forLLM
+		tr.ForUser = meta.forUser
+		tr.Silent = meta.silent
+		if meta.forLLM != "" {
+			tr.Result = meta.forLLM
 		}
 	}
-
-	// Decode block-carrier sentinel into structured Blocks. The marker is
-	// split at its last separator so textual result content may freely
-	// contain the token; a malformed payload degrades to plain text.
-	if strings.HasPrefix(result, "__blocks__") {
-		body := strings.TrimPrefix(result, "__blocks__")
-		if idx := strings.LastIndex(body, "__|__"); idx >= 0 {
-			var blocks []ContentBlock
-			if err := json.Unmarshal([]byte(body[:idx]), &blocks); err == nil && len(blocks) > 0 {
-				tr.Blocks = blocks
-				tr.Result = body[idx+len("__|__"):]
-			}
-		}
+	if err == nil && meta.hasBlocks {
+		tr.Blocks = meta.blocks
 	}
 
 	// tool-level after hooks
@@ -446,7 +459,12 @@ func (e *Executor) executeSerial(ctx context.Context, calls []ToolCall, state *A
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					results[i] = ToolResult{ToolName: tc.Name, Result: fmt.Sprintf("panic: %v", r)}
+					results[i] = ToolResult{
+						ToolCallID: tc.ID,
+						ToolName:   tc.Name,
+						Result:     fmt.Sprintf("panic: %v", r),
+						Err:        fmt.Errorf("tool panic: %v", r),
+					}
 				}
 			}()
 			results[i] = e.Execute(ctx, tc, state)
@@ -487,17 +505,28 @@ func (e *Executor) executeRolling(ctx context.Context, calls []ToolCall, state *
 	defer stopCancelWake()
 
 	runOne := func(idx int, tc ToolCall) {
-		defer func() {
-			if r := recover(); r != nil {
-				results[idx] = ToolResult{ToolName: tc.Name, Result: fmt.Sprintf("panic: %v", r)}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					results[idx] = ToolResult{
+						ToolCallID: tc.ID,
+						ToolName:   tc.Name,
+						Result:     fmt.Sprintf("panic: %v", r),
+						Err:        fmt.Errorf("tool panic: %v", r),
+					}
+				}
+			}()
+			if cb != nil && cb.OnStart != nil {
+				cb.OnStart(tc)
 			}
+			results[idx] = e.Execute(ctx, tc, state)
 		}()
-		if cb != nil && cb.OnStart != nil {
-			cb.OnStart(tc)
-		}
-		results[idx] = e.Execute(ctx, tc, state)
 		if cb != nil && cb.OnEnd != nil {
-			cb.OnEnd(results[idx])
+			res := results[idx]
+			func() {
+				defer func() { _ = recover() }()
+				cb.OnEnd(res)
+			}()
 		}
 	}
 

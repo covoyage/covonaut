@@ -23,6 +23,13 @@ const (
 	headerSessionID       = "Mcp-Session-Id"
 	headerProtocolVersion = "Mcp-Protocol-Version"
 	headerLastEventID     = "Last-Event-ID"
+
+	maxHTTPResponseBytes    = 16 << 20 // 16 MiB
+	maxHTTPErrorBodyBytes   = 1 << 20  // 1 MiB
+	maxPaginationPages      = 1000
+	maxSSEResumeAttempts    = 10
+	maxSSENoProgressResumes = 3
+	maxStreamBackoff        = 30 * time.Second
 )
 
 var errSessionExpired = errors.New("mcp session expired")
@@ -90,7 +97,7 @@ func NewHTTPClient(ctx context.Context, cfg HTTPConfig) (*HTTPClient, error) {
 	}
 	httpClient := cfg.Client
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = util.NewStreamHTTPClient(30 * time.Second)
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &HTTPClient{
@@ -104,12 +111,30 @@ func NewHTTPClient(ctx context.Context, cfg HTTPConfig) (*HTTPClient, error) {
 		capState:        newCapabilityState(),
 	}
 	if err := c.initializeSession(ctx); err != nil {
+		bgCancel()
+		c.stateMu.Lock()
+		if !c.streamStarted {
+			select {
+			case <-c.streamDone:
+			default:
+				close(c.streamDone)
+			}
+		}
+		c.stateMu.Unlock()
 		return nil, err
 	}
 	if cfg.EnableServerStream {
 		c.ensureServerStream()
 	} else {
-		close(c.streamDone)
+		c.stateMu.Lock()
+		if !c.streamStarted {
+			select {
+			case <-c.streamDone:
+			default:
+				close(c.streamDone)
+			}
+		}
+		c.stateMu.Unlock()
 	}
 	return c, nil
 }
@@ -138,8 +163,10 @@ func NewHTTPExtension(ctx context.Context, cfg HTTPConfig) (*HTTPExtension, erro
 
 func (e *HTTPExtension) Name() string { return e.name }
 func (e *HTTPExtension) Init(ctx context.Context, agent *agentcore.Agent) error {
+	e.refreshMu.Lock()
 	e.agent = agent
 	e.toolNames = toolNames(e.tools)
+	e.refreshMu.Unlock()
 	if e.client != nil {
 		e.client.SetEventSink(agent.EmitEvent)
 		e.client.AddNotificationHook(func(ctx context.Context, method string, params json.RawMessage) error {
@@ -214,14 +241,18 @@ func (c *HTTPClient) initializeSession(ctx context.Context) error {
 		return err
 	}
 	c.capState.set(ctx, caps)
+	if err := c.notifyInitialize(ctx); err != nil {
+		return err
+	}
 	c.ensureServerStream()
-	return c.notifyInitialize(ctx)
+	return nil
 }
 
 func (c *HTTPClient) ListTools(ctx context.Context) ([]Tool, error) {
 	var out []Tool
 	cursor := ""
-	for {
+	seen := make(map[string]struct{})
+	for page := 0; page < maxPaginationPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -234,8 +265,13 @@ func (c *HTTPClient) ListTools(ctx context.Context) ([]Tool, error) {
 		if result.NextCursor == "" {
 			return out, nil
 		}
+		if _, dup := seen[result.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp tools/list: repeated pagination cursor %q", result.NextCursor)
+		}
+		seen[result.NextCursor] = struct{}{}
 		cursor = result.NextCursor
 	}
+	return nil, fmt.Errorf("mcp tools/list: pagination exceeded %d pages", maxPaginationPages)
 }
 
 func (c *HTTPClient) CallTool(ctx context.Context, name string, arguments map[string]any) (*ToolResult, error) {
@@ -280,7 +316,9 @@ func (c *HTTPClient) Close() error {
 	if sessionID == "" {
 		return nil
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, c.cfg.Endpoint, nil)
+	delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer delCancel()
+	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, c.cfg.Endpoint, nil)
 	if err != nil {
 		return nil
 	}
@@ -357,12 +395,15 @@ func (c *HTTPClient) callOnce(ctx context.Context, method string, params any, ou
 	if params != nil {
 		msg["params"] = params
 	}
-	resp, err := c.doJSONRPC(ctx, msg, true)
+	resp, cancel, err := c.doJSONRPC(ctx, msg, true)
 	if err != nil {
 		c.notifyCancelledRequest(method, id, ctx.Err())
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 
 	rpcResp, err := c.decodeHTTPRPCResponse(ctx, resp.Body, resp.Header.Get("Content-Type"), id)
 	if err != nil {
@@ -416,28 +457,31 @@ func (c *HTTPClient) notifyOnce(ctx context.Context, method string, params any) 
 	if params != nil {
 		msg["params"] = params
 	}
-	resp, err := c.doJSONRPC(ctx, msg, false)
+	resp, cancel, err := c.doJSONRPC(ctx, msg, false)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 	return nil
 }
 
-func (c *HTTPClient) doJSONRPC(ctx context.Context, msg any, expectResponse bool) (*http.Response, error) {
+func (c *HTTPClient) doJSONRPC(ctx context.Context, msg any, expectResponse bool) (*http.Response, context.CancelFunc, error) {
 	if c.closed.Load() {
-		return nil, errClientClosed
+		return nil, nil, errClientClosed
 	}
-	var cancel context.CancelFunc
-	ctx, cancel = mergeContext(ctx, c.bgCtx)
-	defer cancel()
+	ctx, cancel := mergeContext(ctx, c.bgCtx)
 	data, err := json.Marshal(msg)
 	if err != nil {
-		return nil, fmt.Errorf("mcp marshal request: %w", err)
+		cancel()
+		return nil, nil, fmt.Errorf("mcp marshal request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint, bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("mcp create request: %w", err)
+		cancel()
+		return nil, nil, fmt.Errorf("mcp create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if expectResponse {
@@ -450,30 +494,30 @@ func (c *HTTPClient) doJSONRPC(ctx context.Context, msg any, expectResponse bool
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("mcp http request: %w", err)
+		cancel()
+		return nil, nil, fmt.Errorf("mcp http request: %w", err)
 	}
-	if expectResponse && resp.StatusCode == http.StatusNotFound && requestIncludesSession(msg) {
-		resp.Body.Close()
-		return nil, sessionExpiredError{sessionID: sessionID}
+	if resp.StatusCode == http.StatusNotFound && sessionID != "" && requestIncludesSession(msg) {
+		_ = resp.Body.Close()
+		cancel()
+		return nil, nil, sessionExpiredError{sessionID: sessionID}
 	}
 	if expectResponse {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			return nil, fmt.Errorf("mcp http status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+			_ = resp.Body.Close()
+			cancel()
+			return nil, nil, fmt.Errorf("mcp http status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		return resp, nil
-	}
-	if resp.StatusCode == http.StatusNotFound && requestIncludesSession(msg) {
-		resp.Body.Close()
-		return nil, sessionExpiredError{sessionID: sessionID}
+		return resp, cancel, nil
 	}
 	if resp.StatusCode != http.StatusAccepted && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return nil, fmt.Errorf("mcp notify status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		_ = resp.Body.Close()
+		cancel()
+		return nil, nil, fmt.Errorf("mcp notify status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return resp, nil
+	return resp, cancel, nil
 }
 
 func (c *HTTPClient) applyHeaders(req *http.Request, includeProtocol bool, includeSession bool) {
@@ -515,8 +559,11 @@ func (c *HTTPClient) decodeHTTPRPCResponse(ctx context.Context, body io.Reader, 
 		return c.decodeSSERPCResponse(ctx, body, expectedID)
 	}
 	var rpcResp rpcResponse
-	if err := json.NewDecoder(body).Decode(&rpcResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(body, maxHTTPResponseBytes)).Decode(&rpcResp); err != nil {
 		return nil, err
+	}
+	if expectedID != "" && rpcResp.ID != nil && fmt.Sprint(rpcResp.ID) != expectedID {
+		return nil, fmt.Errorf("mcp response id mismatch: got %v, want %s", rpcResp.ID, expectedID)
 	}
 	return &rpcResp, nil
 }
@@ -531,11 +578,20 @@ func (c *HTTPClient) decodeSSERPCResponse(ctx context.Context, body io.Reader, e
 		return resp, nil
 	}
 	state.merge(nextState)
-	for {
+	noProgress := 0
+	for attempt := 1; attempt <= maxSSEResumeAttempts; attempt++ {
 		if state.lastEventID == "" {
 			return nil, fmt.Errorf("mcp sse stream ended before response %q", expectedID)
 		}
-		if err := sleepContext(ctx, state.retry); err != nil {
+		prevID := state.lastEventID
+		delay := state.retry
+		if delay <= 0 {
+			delay = time.Duration(attempt) * 200 * time.Millisecond
+			if delay > 5*time.Second {
+				delay = 5 * time.Second
+			}
+		}
+		if err := sleepContext(ctx, delay); err != nil {
 			return nil, err
 		}
 		resumeResp, err := c.resumeSSE(ctx, state.lastEventID)
@@ -551,7 +607,16 @@ func (c *HTTPClient) decodeSSERPCResponse(ctx context.Context, body io.Reader, e
 			return resp, nil
 		}
 		state.merge(nextState)
+		if state.lastEventID == prevID {
+			noProgress++
+			if noProgress >= maxSSENoProgressResumes {
+				return nil, fmt.Errorf("mcp sse stream made no progress resuming response %q after %d attempts", expectedID, noProgress)
+			}
+		} else {
+			noProgress = 0
+		}
 	}
+	return nil, fmt.Errorf("mcp sse stream exceeded %d resume attempts waiting for response %q", maxSSEResumeAttempts, expectedID)
 }
 
 func readSSERPCResponse(body io.Reader, expectedID string) (*rpcResponse, sseStreamState, error) {
@@ -705,18 +770,21 @@ func (c *HTTPClient) resumeSSE(ctx context.Context, lastEventID string) (*http.R
 		return nil, fmt.Errorf("mcp resume request: %w", err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		sessionID, _ := c.sessionState()
-		return nil, sessionExpiredError{sessionID: sessionID}
+		if sessionID != "" {
+			return nil, sessionExpiredError{sessionID: sessionID}
+		}
+		return nil, fmt.Errorf("mcp resume status %d: endpoint not found", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("mcp resume status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("mcp resume expected text/event-stream, got %q: %s", resp.Header.Get("Content-Type"), strings.TrimSpace(string(body)))
 	}
 	return resp, nil
@@ -775,21 +843,28 @@ func expiredSessionID(err error) string {
 }
 
 func (c *HTTPClient) callInitialize(ctx context.Context, params any, out any) (http.Header, error) {
+	id := strconv.FormatInt(c.nextID.Add(1), 10)
 	msg := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      strconv.FormatInt(c.nextID.Add(1), 10),
+		"id":      id,
 		"method":  "initialize",
 		"params":  params,
 	}
-	resp, err := c.doJSONRPC(ctx, msg, true)
+	resp, cancel, err := c.doJSONRPC(ctx, msg, true)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 
 	var rpcResp rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxHTTPResponseBytes)).Decode(&rpcResp); err != nil {
 		return resp.Header, fmt.Errorf("mcp initialize decode response: %w", err)
+	}
+	if rpcResp.ID != nil && fmt.Sprint(rpcResp.ID) != id {
+		return resp.Header, fmt.Errorf("mcp initialize response id mismatch: got %v, want %s", rpcResp.ID, id)
 	}
 	if rpcResp.Error != nil {
 		return resp.Header, fmt.Errorf("mcp initialize: %s", rpcResp.Error.Message)
@@ -807,11 +882,14 @@ func (c *HTTPClient) notifyInitialize(ctx context.Context) error {
 		"jsonrpc": "2.0",
 		"method":  "notifications/initialized",
 	}
-	resp, err := c.doJSONRPC(ctx, msg, false)
+	resp, cancel, err := c.doJSONRPC(ctx, msg, false)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 	return nil
 }
 
@@ -819,6 +897,24 @@ func (c *HTTPClient) runServerStream() {
 	defer close(c.streamDone)
 	state := sseStreamState{}
 	reconnectAttempts := 0
+	backoff := time.Second
+	nextBackoff := func() time.Duration {
+		d := backoff
+		if state.retry > d {
+			d = state.retry
+		}
+		if d <= 0 {
+			d = time.Second
+		}
+		if d > maxStreamBackoff {
+			d = maxStreamBackoff
+		}
+		backoff *= 2
+		if backoff > maxStreamBackoff {
+			backoff = maxStreamBackoff
+		}
+		return d
+	}
 	for {
 		select {
 		case <-c.bgCtx.Done():
@@ -832,11 +928,13 @@ func (c *HTTPClient) runServerStream() {
 				c.emitReconnectEvent(ReconnectPhaseSucceeded, ReconnectReasonServerStreamWake, reconnectAttempts, "", "", state.lastEventID, nil)
 				reconnectAttempts = 0
 			}
+			backoff = time.Second
 			state.merge(nextState)
-			if state.retry <= 0 {
-				state.retry = time.Second
+			delay := state.retry
+			if delay <= 0 {
+				delay = time.Second
 			}
-			if err := sleepContext(c.bgCtx, state.retry); err != nil {
+			if err := sleepContext(c.bgCtx, delay); err != nil {
 				return
 			}
 			continue
@@ -855,7 +953,7 @@ func (c *HTTPClient) runServerStream() {
 			if reinitErr := c.reinitializeSession(c.bgCtx, staleSession); reinitErr != nil {
 				c.emitReconnectEvent(ReconnectPhaseFailed, ReconnectReasonServerStream404, reconnectAttempts, staleSession, "", state.lastEventID, reinitErr)
 				c.reportAsyncError(reinitErr)
-				if err := sleepContext(c.bgCtx, time.Second); err != nil {
+				if err := sleepContext(c.bgCtx, nextBackoff()); err != nil {
 					return
 				}
 				continue
@@ -863,15 +961,13 @@ func (c *HTTPClient) runServerStream() {
 			sessionID, _ := c.sessionState()
 			c.emitReconnectEvent(ReconnectPhaseSucceeded, ReconnectReasonServerStream404, reconnectAttempts, staleSession, sessionID, state.lastEventID, nil)
 			state = sseStreamState{}
+			backoff = time.Second
 			continue
 		}
 		reconnectAttempts++
 		c.emitTransportError("server_stream", ReconnectReasonServerStreamEOF, err, 0, "", state.lastEventID, true)
 		c.reportAsyncError(err)
-		if state.retry <= 0 {
-			state.retry = time.Second
-		}
-		if err := sleepContext(c.bgCtx, state.retry); err != nil {
+		if err := sleepContext(c.bgCtx, nextBackoff()); err != nil {
 			return
 		}
 	}
@@ -895,17 +991,20 @@ func (c *HTTPClient) listenServerStreamOnce(ctx context.Context, lastEventID str
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		sessionID, _ := c.sessionState()
-		return sseStreamState{}, sessionExpiredError{sessionID: sessionID}
+		if sessionID != "" {
+			return sseStreamState{}, sessionExpiredError{sessionID: sessionID}
+		}
+		return sseStreamState{}, fmt.Errorf("mcp server stream status %d: endpoint not found", resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusMethodNotAllowed {
 		return sseStreamState{}, errServerStreamUnsupported
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
 		return sseStreamState{}, fmt.Errorf("mcp server stream status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
 		return sseStreamState{}, fmt.Errorf("mcp server stream expected text/event-stream, got %q: %s", resp.Header.Get("Content-Type"), strings.TrimSpace(string(body)))
 	}
 
@@ -982,11 +1081,14 @@ func (c *HTTPClient) respondToServerRequest(ctx context.Context, id any, result 
 	} else {
 		msg["result"] = result
 	}
-	resp, err := c.doJSONRPC(ctx, msg, false)
+	resp, cancel, err := c.doJSONRPC(ctx, msg, false)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+		cancel()
+	}()
 	return nil
 }
 
@@ -1023,10 +1125,13 @@ func (c *HTTPClient) emitRuntimeEvent(event agentcore.Event) {
 }
 
 func (e *HTTPExtension) emitCapabilitiesEvent(caps ServerCapabilities) {
-	if e.agent == nil {
+	e.refreshMu.Lock()
+	agent := e.agent
+	e.refreshMu.Unlock()
+	if agent == nil {
 		return
 	}
-	e.agent.EmitEvent(CapabilitiesUpdatedEvent{
+	agent.EmitEvent(CapabilitiesUpdatedEvent{
 		At:           time.Now(),
 		Extension:    e.name,
 		Transport:    "http",

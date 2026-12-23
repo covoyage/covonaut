@@ -59,6 +59,7 @@ type EventSnapshotProvider interface {
 type ExtensionRegistry struct {
 	mu         sync.RWMutex
 	extensions []Extension
+	borrowed   map[Extension]bool
 }
 
 func NewExtensionRegistry() *ExtensionRegistry {
@@ -67,6 +68,15 @@ func NewExtensionRegistry() *ExtensionRegistry {
 
 // Register adds extensions and immediately initializes them.
 func (r *ExtensionRegistry) Register(ctx context.Context, agent *Agent, exts ...Extension) error {
+	return r.registerWithOwnership(ctx, agent, false, exts...)
+}
+
+// registerBorrowed registers extensions without taking Dispose ownership.
+func (r *ExtensionRegistry) registerBorrowed(ctx context.Context, agent *Agent, exts ...Extension) error {
+	return r.registerWithOwnership(ctx, agent, true, exts...)
+}
+
+func (r *ExtensionRegistry) registerWithOwnership(ctx context.Context, agent *Agent, borrowed bool, exts ...Extension) error {
 	defer agent.rebuildExecutor()
 	for _, ext := range exts {
 		if err := ext.Init(ctx, agent); err != nil {
@@ -114,6 +124,12 @@ func (r *ExtensionRegistry) Register(ctx context.Context, agent *Agent, exts ...
 
 		r.mu.Lock()
 		r.extensions = append(r.extensions, ext)
+		if borrowed {
+			if r.borrowed == nil {
+				r.borrowed = make(map[Extension]bool)
+			}
+			r.borrowed[ext] = true
+		}
 		r.mu.Unlock()
 	}
 	return nil
@@ -132,17 +148,24 @@ func appendLifecycleHook(existing, next LifecycleHook) LifecycleHook {
 	return LifecycleChain{existing, next}
 }
 
-// Dispose tears down all registered extensions in reverse order.
+// Dispose tears down all owned registered extensions in reverse order.
 func (r *ExtensionRegistry) Dispose() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	exts := r.extensions
+	borrowed := r.borrowed
+	r.extensions = nil
+	r.borrowed = nil
+	r.mu.Unlock()
+
 	var firstErr error
-	for i := len(r.extensions) - 1; i >= 0; i-- {
-		if err := r.extensions[i].Dispose(); err != nil && firstErr == nil {
+	for i := len(exts) - 1; i >= 0; i-- {
+		if borrowed[exts[i]] {
+			continue
+		}
+		if err := exts[i].Dispose(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	r.extensions = nil
 	return firstErr
 }
 

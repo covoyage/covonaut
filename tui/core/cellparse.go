@@ -61,28 +61,29 @@ func ParseLine(s string) Row {
 		if c == 0x1B {
 			adv := SkipAnsiSeq(s, i)
 			if adv == 0 {
-				// Lone ESC with no continuation — treat as a literal byte.
-				adv = 1
-			} else {
-				// Is this CURSOR_MARKER specifically? It's an APC of the
-				// form "\x1b_pi:c\x07". Detect by prefix match.
-				if adv == len(CURSOR_MARKER) && s[i:i+adv] == CURSOR_MARKER {
-					if cursorCol < 0 {
-						cursorCol = int(visibleWidthOfCells(cells))
-					}
-					i += adv
-					continue
+				// Drop lone or unterminated ESC so it can never be injected
+				// as a raw control byte into a cell.
+				i++
+				continue
+			}
+			// Is this CURSOR_MARKER specifically? It's an APC of the
+			// form "\x1b_pi:c\x07". Detect by prefix match.
+			if adv == len(CURSOR_MARKER) && s[i:i+adv] == CURSOR_MARKER {
+				if cursorCol < 0 {
+					cursorCol = int(visibleWidthOfCells(cells))
 				}
-				// Is this an SGR (CSI ... m)?
-				if isSGRSequence(s, i, adv) {
-					params := s[i+2 : i+adv-1]
-					style = ParseSGR(params, style)
-				}
-				// All other escapes (CSI non-SGR, OSC, APC, etc.) are
-				// zero-width and have no cell representation.
 				i += adv
 				continue
 			}
+			// Is this an SGR (CSI ... m)?
+			if isSGRSequence(s, i, adv) {
+				params := s[i+2 : i+adv-1]
+				style = ParseSGR(params, style)
+			}
+			// All other escapes (CSI non-SGR, OSC, APC, etc.) are
+			// zero-width and have no cell representation.
+			i += adv
+			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size <= 1 {
@@ -157,8 +158,8 @@ func hasUnrepresentableEscape(s string) bool {
 				if !isSGRSequence(s, i, adv) {
 					return true
 				}
-			case ']', '_', 'P', '^':
-				// OSC / APC / DCS / PM. CURSOR_MARKER is the only allowed one.
+			case ']', '_', 'P', '^', 'X':
+				// OSC / APC / DCS / PM / SOS. CURSOR_MARKER is the only allowed one.
 				if s[i:i+adv] != CURSOR_MARKER {
 					return true
 				}

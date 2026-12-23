@@ -81,11 +81,11 @@ func (s *StreamReader[T]) Recv() (T, bool) {
 func (s *StreamReader[T]) Cancel() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	select {
-	case <-s.stop:
-	default:
-		close(s.stop)
+	if s.closed {
+		return
 	}
+	s.closed = true
+	close(s.stop)
 }
 
 // Done returns a channel that is closed when the consumer cancels the stream or the stream is done.
@@ -145,6 +145,7 @@ func Map[I, O any](src *StreamReader[I], fn func(I) (O, error)) *StreamReader[O]
 			}
 			mapped, err := fn(val)
 			if err != nil {
+				src.Cancel()
 				out.SetError(err)
 				return
 			}
@@ -191,7 +192,25 @@ func Merge[T any](readers ...*StreamReader[T]) *StreamReader[T] {
 				}
 			}()
 			for {
-				val, ok := src.Recv()
+				var val T
+				var ok bool
+				select {
+				case val = <-src.ch:
+					ok = true
+				case <-out.Done():
+					src.Cancel()
+					return
+				default:
+					select {
+					case val = <-src.ch:
+						ok = true
+					case <-out.Done():
+						src.Cancel()
+						return
+					case <-src.stop:
+						ok = false
+					}
+				}
 				if !ok {
 					return
 				}

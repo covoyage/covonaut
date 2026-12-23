@@ -103,7 +103,6 @@ type Agent struct {
 	extensions             *ExtensionRegistry
 	contextEngine          ContextEngine
 	engineReg              *EngineRegistry
-	interrupted            *InterruptReason
 	failoverMu             sync.Mutex
 	lastTarget             *ModelTarget
 	compactionMu           sync.Mutex
@@ -148,6 +147,7 @@ func New(cfg Config) *Agent {
 	engineReg := NewEngineRegistry()
 
 	var ctxEngine ContextEngine
+	var engineInitErr error
 	if cfg.CustomEngine != nil {
 		ctxEngine = cfg.CustomEngine
 	} else if cfg.ContextWindow > 0 {
@@ -171,16 +171,18 @@ func New(cfg Config) *Agent {
 			CompressionProvider:  cfg.CompressionProvider,
 			CompressionBaseURL:   cfg.CompressionBaseURL,
 			CompressionAPIKey:    cfg.CompressionAPIKey,
+			antiThrashDisabled:   cfg.antiThrashSet && !cfg.AntiThrashEnabled,
 		}
 		var err error
 		ctxEngine, err = engineReg.Create(engineName, engineCfg)
 		if err != nil {
-			ctxEngine = engineReg.factories[engineReg.Default()](engineCfg)
+			engineInitErr = fmt.Errorf("initialize context engine: %w", err)
 		}
 	}
 
 	a := &Agent{
 		config:        cfg,
+		initErr:       engineInitErr,
 		state:         NewState(),
 		registry:      reg,
 		executor:      NewExecutor(reg, execCfg),
@@ -202,7 +204,9 @@ func New(cfg Config) *Agent {
 
 	if len(cfg.Extensions) > 0 {
 		if err := a.extensions.Register(context.Background(), a, cfg.Extensions...); err != nil {
-			a.initErr = fmt.Errorf("initialize extensions: %w", err)
+			if a.initErr == nil {
+				a.initErr = fmt.Errorf("initialize extensions: %w", err)
+			}
 		}
 	}
 
@@ -254,8 +258,12 @@ func (a *Agent) EmitExtensionSnapshots() {
 }
 
 // SetEventBus replaces the agent's event bus (used by sub-agents to forward
-// events to a parent's bus). The agent will not close a bus it did not create.
+// events to a parent's bus). Any previously owned bus is closed first. The
+// agent will not close a bus it did not create.
 func (a *Agent) SetEventBus(bus *EventBus) {
+	if a.ownsEventBus && a.eventBus != nil && a.eventBus != bus {
+		a.eventBus.Close()
+	}
 	a.eventBus = bus
 	a.ownsEventBus = false
 }
@@ -285,6 +293,11 @@ func (a *Agent) ApplyCallConfig(cc *CallConfig) {
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
 	if cc.Model != "" {
+		if cc.Model != a.config.Model {
+			a.failoverMu.Lock()
+			a.lastTarget = nil
+			a.failoverMu.Unlock()
+		}
 		a.config.Model = cc.Model
 	}
 	if cc.ResponseFormat != nil {
@@ -391,6 +404,8 @@ func (a *Agent) ExtensionNames() []string { return a.extensions.Names() }
 
 // ContextEngine returns the active context engine (nil if compaction is disabled).
 func (a *Agent) ContextEngine() ContextEngine {
+	a.configMu.RLock()
+	defer a.configMu.RUnlock()
 	return a.contextEngine
 }
 
@@ -401,29 +416,32 @@ func (a *Agent) RegisterContextEngine(name string, factory ContextEngineFactory)
 
 // SetContextEngine replaces the active context engine at runtime.
 func (a *Agent) SetContextEngine(engine ContextEngine) {
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
 	a.contextEngine = engine
 }
 
 // ResetContextEngine clears per-session state for the active engine.
 func (a *Agent) ResetContextEngine() {
-	if a.contextEngine != nil {
-		a.contextEngine.OnSessionReset()
+	if engine := a.ContextEngine(); engine != nil {
+		engine.OnSessionReset()
 	}
 }
 
 // ContextEngineStats returns diagnostics from the active engine.
 func (a *Agent) ContextEngineStats() map[string]any {
-	if a.contextEngine == nil {
+	engine := a.ContextEngine()
+	if engine == nil {
 		return nil
 	}
 	stats := map[string]any{
-		"name":              a.contextEngine.Name(),
-		"context_length":    a.contextEngine.ContextLength(),
-		"threshold_tokens":  a.contextEngine.ThresholdTokens(),
-		"compression_count": a.contextEngine.CompressionCount(),
-		"last_savings_pct":  a.contextEngine.LastSavingsPct(),
+		"name":              engine.Name(),
+		"context_length":    engine.ContextLength(),
+		"threshold_tokens":  engine.ThresholdTokens(),
+		"compression_count": engine.CompressionCount(),
+		"last_savings_pct":  engine.LastSavingsPct(),
 	}
-	if ce, ok := a.contextEngine.(*CompressorEngine); ok {
+	if ce, ok := engine.(*CompressorEngine); ok {
 		stats["details"] = ce.SummaryStats()
 	}
 	return stats
@@ -434,8 +452,8 @@ func (a *Agent) ContextEngineStats() map[string]any {
 // multiple times. After Close, the agent should not be used for further Run
 // calls — create a new Agent instead.
 func (a *Agent) Close() {
-	if a.contextEngine != nil {
-		a.contextEngine.OnSessionEnd()
+	if engine := a.ContextEngine(); engine != nil {
+		engine.OnSessionEnd()
 	}
 	_ = a.extensions.Dispose()
 	if a.ownsEventBus {
@@ -446,17 +464,19 @@ func (a *Agent) Close() {
 // --- persistence ---
 
 func (a *Agent) SaveState(ctx context.Context, key string) error {
-	if a.config.Store == nil {
+	store := a.Config().Store
+	if store == nil {
 		return fmt.Errorf("no store configured")
 	}
-	return a.config.Store.Save(ctx, key, a.state.Snapshot())
+	return store.Save(ctx, key, a.state.Snapshot())
 }
 
 func (a *Agent) LoadState(ctx context.Context, key string) error {
-	if a.config.Store == nil {
+	store := a.Config().Store
+	if store == nil {
 		return fmt.Errorf("no store configured")
 	}
-	snap, err := a.config.Store.Load(ctx, key)
+	snap, err := store.Load(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -465,33 +485,35 @@ func (a *Agent) LoadState(ctx context.Context, key string) error {
 		return err
 	}
 	a.state.Restore(snap)
-	a.interrupted = a.state.GetInterruptReason()
 	return nil
 }
 
 func (a *Agent) stateMigrators() map[int]StateSnapshotMigrator {
-	if a.config.StateMigrators != nil {
-		return a.config.StateMigrators
+	cfg := a.Config()
+	if cfg.StateMigrators != nil {
+		return cfg.StateMigrators
 	}
-	if a.config.Checkpoint != nil {
-		return a.config.Checkpoint.Migrators
+	if cfg.Checkpoint != nil {
+		return cfg.Checkpoint.Migrators
 	}
 	return nil
 }
 
 func (a *Agent) checkpointThreadID() string {
-	if a.config.Checkpoint == nil || a.config.Checkpoint.ThreadID == "" {
+	cfg := a.Config()
+	if cfg.Checkpoint == nil || cfg.Checkpoint.ThreadID == "" {
 		return "default"
 	}
-	return a.config.Checkpoint.ThreadID
+	return cfg.Checkpoint.ThreadID
 }
 
 // SaveCheckpoint persists the current StateSnapshot to the configured CheckpointSaver.
 func (a *Agent) SaveCheckpoint(ctx context.Context) (int64, error) {
-	if a.config.Checkpoint == nil || a.config.Checkpoint.Saver == nil {
+	cfg := a.Config()
+	if cfg.Checkpoint == nil || cfg.Checkpoint.Saver == nil {
 		return 0, fmt.Errorf("checkpoint: no saver configured")
 	}
-	return a.config.Checkpoint.Saver.Append(ctx, a.checkpointThreadID(), a.state.Snapshot())
+	return cfg.Checkpoint.Saver.Append(ctx, a.checkpointThreadID(), a.state.Snapshot())
 }
 
 // RestoreLatestCheckpoint loads the latest snapshot for threadID into this agent.
@@ -500,14 +522,15 @@ func (a *Agent) SaveCheckpoint(ctx context.Context) (int64, error) {
 // reply, StatusInterrupted after an interrupt); call Resume() to continue from
 // an interrupt, or SetStatus(StatusRunning) before Continue for a normal follow-up.
 func (a *Agent) RestoreLatestCheckpoint(ctx context.Context, threadID string) error {
-	if a.config.Checkpoint == nil || a.config.Checkpoint.Saver == nil {
+	cfg := a.Config()
+	if cfg.Checkpoint == nil || cfg.Checkpoint.Saver == nil {
 		return fmt.Errorf("checkpoint: no saver configured")
 	}
 	tid := threadID
 	if tid == "" {
 		tid = a.checkpointThreadID()
 	}
-	snap, _, err := a.config.Checkpoint.Saver.Latest(ctx, tid)
+	snap, _, err := cfg.Checkpoint.Saver.Latest(ctx, tid)
 	if err != nil {
 		return err
 	}
@@ -516,15 +539,15 @@ func (a *Agent) RestoreLatestCheckpoint(ctx context.Context, threadID string) er
 		return err
 	}
 	a.state.Restore(snap)
-	a.interrupted = a.state.GetInterruptReason()
 	return nil
 }
 
 func (a *Agent) appendCheckpoint(ctx context.Context) error {
-	if a.config.Checkpoint == nil || a.config.Checkpoint.Saver == nil {
+	cfg := a.Config()
+	if cfg.Checkpoint == nil || cfg.Checkpoint.Saver == nil {
 		return nil
 	}
-	_, err := a.config.Checkpoint.Saver.Append(ctx, a.checkpointThreadID(), a.state.Snapshot())
+	_, err := cfg.Checkpoint.Saver.Append(ctx, a.checkpointThreadID(), a.state.Snapshot())
 	return err
 }
 
@@ -568,11 +591,15 @@ func (a *Agent) RunWithMessage(ctx context.Context, message Message) (string, er
 	// Only persist system prompt if not already present in conversation history.
 	if sp := a.systemPrompt(); sp != "" && !a.state.HasSystemPrompt() {
 		if err := a.persistMessage(ctx, Message{Role: RoleSystem, Content: sp}); err != nil {
+			a.state.SetStatus(StatusError)
+			a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: err})
 			span.RecordError(err)
 			return "", WrapNodeError(err, "lifecycle:persist_system")
 		}
 	}
 	if err := a.persistMessage(ctx, message); err != nil {
+		a.state.SetStatus(StatusError)
+		a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: err})
 		span.RecordError(err)
 		return "", WrapNodeError(err, "lifecycle:persist_user")
 	}
@@ -581,13 +608,18 @@ func (a *Agent) RunWithMessage(ctx context.Context, message Message) (string, er
 	if lc := a.lifecycle(); lc != nil {
 		arc := &AgentRunContext{Agent: a, Input: input, Messages: a.state.Messages()}
 		if err := lc.BeforeAgentRun(ctx, arc); err != nil {
+			wrapped := WrapNodeError(err, "lifecycle:before_agent_run")
+			a.state.SetStatus(StatusError)
+			lc.AfterAgentRun(ctx, arc, "", wrapped)
+			a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: wrapped})
 			span.RecordError(err)
-			return "", WrapNodeError(err, "lifecycle:before_agent_run")
+			return "", wrapped
 		}
 	}
 
-	if a.contextEngine != nil {
-		a.contextEngine.OnSessionStart(ctx, a.config.Model, a.config.ContextWindow)
+	if engine := a.ContextEngine(); engine != nil {
+		cfg := a.Config()
+		engine.OnSessionStart(ctx, cfg.Model, cfg.ContextWindow)
 	}
 
 	output, err := a.runLoop(ctx)
@@ -639,7 +671,7 @@ func (a *Agent) Continue(ctx context.Context) (string, error) {
 // Interrupted returns the interrupt reason if the agent was interrupted,
 // or nil if it completed normally or hasn't run yet.
 func (a *Agent) Interrupted() *InterruptReason {
-	return a.interrupted
+	return a.state.GetInterruptReason()
 }
 
 // Resume continues execution after an interrupt. The agent must have
@@ -654,17 +686,17 @@ func (a *Agent) Resume(ctx context.Context) (string, error) {
 	if ir == nil {
 		return "", fmt.Errorf("agent is not interrupted (status: %s)", a.state.Status())
 	}
-	ctx, span, _ := StartComponentRun(ctx, a.tracer(), "agent", a.config.Name,
-		Attr("agent.name", a.config.Name),
+	cfg := a.Config()
+	ctx, span, _ := StartComponentRun(ctx, a.tracer(), "agent", cfg.Name,
+		Attr("agent.name", cfg.Name),
 		Attr("agent.resume", true),
 	)
 	defer span.End()
-	a.interrupted = nil
 	a.state.ClearInterruptReason()
 	a.state.SetStatus(StatusRunning)
 	a.emit(ctx, &AgentStartEvent{
 		baseEvent: newBase(EventAgentStart),
-		AgentName: a.config.Name,
+		AgentName: cfg.Name,
 	})
 
 	defer a.eventBus.Drain()
@@ -727,13 +759,15 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				return "", err
 			}
 
-			// Grace call: on the final allowed turn, inject a wrap-up instruction
-			// so the model can produce a meaningful summary instead of being hard-killed.
+			// Grace call: on the final allowed turn, inject a transient wrap-up
+			// instruction so the model can produce a summary without persisting
+			// it into conversation state or letting SteeringOneAtATime starve it.
+			var finalTurnMsg *Message
 			if a.config.MaxTurns > 0 && a.config.MaxTurns < 1<<30 && turn-loopStartTurn == a.config.MaxTurns {
-				a.steering.Push(Message{
+				finalTurnMsg = &Message{
 					Role:    RoleSystem,
 					Content: "[FINAL TURN] You have reached the maximum number of tool-calling turns. You MUST produce your final response now without making any more tool calls.",
-				})
+				}
 			}
 
 			// Context compaction
@@ -784,14 +818,30 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 			toolStep = a.registry.captureStep()
 			ctx = withToolStep(ctx, toolStep)
 			ctx = a.withProviderRetryBudget(ctx)
-			req, selectErr := a.PreviewModelRequest(ctx, a.state.Messages())
+			reqMsgs := a.state.Messages()
+			if finalTurnMsg != nil {
+				reqMsgs = append(reqMsgs, *finalTurnMsg)
+			}
+			req, selectErr := a.PreviewModelRequest(ctx, reqMsgs)
 			if selectErr != nil {
 				if errors.Is(selectErr, context.Canceled) && ctx.Err() != nil {
 					a.state.SetStatus(StatusFinished)
-					a.emit(ctx, &AgentEndEvent{baseEvent: newBase(EventAgentEnd), AgentName: a.config.Name})
+					a.emit(ctx, &TurnEndEvent{baseEvent: newBase(EventTurnEnd), Turn: turn})
+					if lc := a.lifecycle(); lc != nil {
+						lc.AfterTurn(ctx, &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: turn}, TurnInfo{HadToolCalls: false})
+					}
+					checkpointCtx, cancelCheckpoint := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					checkpointErr := a.checkpointTurnEnd(checkpointCtx, turn)
+					cancelCheckpoint()
+					if checkpointErr != nil {
+						a.state.SetStatus(StatusError)
+						a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: checkpointErr})
+						return "", checkpointErr
+					}
+					a.emit(ctx, &AgentEndEvent{baseEvent: newBase(EventAgentEnd), AgentName: a.Config().Name})
 					return "", nil
 				}
-				ne := NewNodeError("tool selection failed", selectErr, a.config.Name, fmt.Sprintf("turn:%d", turn))
+				ne := NewNodeError("tool selection failed", selectErr, a.Config().Name, fmt.Sprintf("turn:%d", turn))
 				a.state.SetStatus(StatusError)
 				a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: ne})
 				return "", ne
@@ -802,7 +852,7 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 				arc := &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: turn}
 				mcc := &ModelCallContext{Request: req}
 				if lcErr := lc.BeforeModelCall(ctx, arc, mcc); lcErr != nil {
-					ne := NewNodeError("lifecycle before_model_call failed", lcErr, a.config.Name, fmt.Sprintf("turn:%d", turn))
+					ne := NewNodeError("lifecycle before_model_call failed", lcErr, a.Config().Name, fmt.Sprintf("turn:%d", turn))
 					a.state.SetStatus(StatusError)
 					a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: ne})
 					return "", ne
@@ -812,13 +862,29 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 			resp, err := a.callProviderWithOutputRecoveryBudget(ctx, req, &stalledEmptyRetries)
 			if err != nil {
 				// Context overflow: attempt compaction then retry once
-				if IsContextOverflowError(err) && a.config.ContextWindow > 0 {
+				if IsContextOverflowError(err) && a.Config().ContextWindow > 0 {
 					if compErr := a.ForceCompact(ctx); compErr == nil {
-						refreshed, previewErr := a.PreviewModelRequest(ctx, a.state.Messages())
+						refreshedMsgs := a.state.Messages()
+						if finalTurnMsg != nil {
+							refreshedMsgs = append(refreshedMsgs, *finalTurnMsg)
+						}
+						refreshed, previewErr := a.PreviewModelRequest(ctx, refreshedMsgs)
 						if previewErr != nil {
 							if errors.Is(previewErr, context.Canceled) && ctx.Err() != nil {
 								a.state.SetStatus(StatusFinished)
-								a.emit(ctx, &AgentEndEvent{baseEvent: newBase(EventAgentEnd), AgentName: a.config.Name})
+								a.emit(ctx, &TurnEndEvent{baseEvent: newBase(EventTurnEnd), Turn: turn})
+								if lc := a.lifecycle(); lc != nil {
+									lc.AfterTurn(ctx, &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: turn}, TurnInfo{HadToolCalls: false})
+								}
+								checkpointCtx, cancelCheckpoint := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+								checkpointErr := a.checkpointTurnEnd(checkpointCtx, turn)
+								cancelCheckpoint()
+								if checkpointErr != nil {
+									a.state.SetStatus(StatusError)
+									a.emit(ctx, &AgentErrorEvent{baseEvent: newBase(EventAgentError), Err: checkpointErr})
+									return "", checkpointErr
+								}
+								a.emit(ctx, &AgentEndEvent{baseEvent: newBase(EventAgentEnd), AgentName: a.Config().Name})
 								return "", nil
 							}
 							return "", previewErr
@@ -998,12 +1064,21 @@ func (a *Agent) runLoop(ctx context.Context) (string, error) {
 
 			if err := a.executeToolCalls(ctx, resp.ToolCalls); err != nil {
 				if IsInterrupt(err) {
+					reason := a.state.GetInterruptReason()
 					a.state.SetStatus(StatusInterrupted)
-					a.state.SetInterruptReason(a.interrupted)
+					a.emit(ctx, &TurnEndEvent{
+						baseEvent: newBase(EventTurnEnd),
+						Turn:      turn,
+						Usage:     resp.Usage,
+					})
+					if lc := a.lifecycle(); lc != nil {
+						arc := &AgentRunContext{Agent: a, Messages: a.state.Messages(), Turn: turn}
+						lc.AfterTurn(ctx, arc, TurnInfo{HadToolCalls: true})
+					}
 					a.emit(ctx, &AgentInterruptEvent{
 						baseEvent: newBase(EventAgentInterrupt),
-						AgentName: a.config.Name,
-						Reason:    a.interrupted,
+						AgentName: a.Config().Name,
+						Reason:    reason,
 					})
 
 					return "", nil
@@ -1257,12 +1332,13 @@ func (a *Agent) checkpointTurnEnd(ctx context.Context, turn int64) error {
 // --- context compaction ---
 
 func (a *Agent) maybeCompact(ctx context.Context) error {
-	if a.contextEngine == nil {
+	engine := a.ContextEngine()
+	if engine == nil {
 		return nil
 	}
 	msgs := a.state.Messages()
 	toolDefs := a.registry.Definitions()
-	if !a.contextEngine.ShouldCompact(msgs, toolDefs, a.config.ContextWindow) {
+	if !engine.ShouldCompact(msgs, toolDefs, a.Config().ContextWindow) {
 		return nil
 	}
 	return a.forceCompact(ctx, "", "auto")
@@ -1282,9 +1358,11 @@ func (a *Agent) forceCompact(ctx context.Context, focusTopic, reason string) (er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if a.contextEngine == nil {
+	engine := a.ContextEngine()
+	if engine == nil {
 		return nil
 	}
+	cfg := a.Config()
 	run := compactionRun{
 		record: CompactionRecord{ID: newRunID(), Reason: reason},
 		before: EstimateMessagesTokens(a.state.Messages()) + EstimateToolDefinitionsTokens(a.registry.Definitions()),
@@ -1293,7 +1371,7 @@ func (a *Agent) forceCompact(ctx context.Context, focusTopic, reason string) (er
 	ctx = context.WithValue(ctx, compactionRunKey{}, run)
 	a.emit(ctx, &CompactionStartEvent{
 		baseEvent: newBase(EventCompactionStart), CompactionID: run.record.ID, Reason: reason,
-		TokensBefore: run.before, ContextWindow: a.config.ContextWindow,
+		TokensBefore: run.before, ContextWindow: cfg.ContextWindow,
 	})
 	defer func() {
 		if err != nil {
@@ -1311,7 +1389,7 @@ func (a *Agent) forceCompact(ctx context.Context, focusTopic, reason string) (er
 		return a.compactPrepared(ctx, focusTopic, committer)
 	}
 	msgs := a.state.Messages()
-	newMsgs, messagesCut, err := a.contextEngine.Compress(ctx, msgs, focusTopic)
+	newMsgs, messagesCut, err := engine.Compress(ctx, msgs, focusTopic)
 	if err != nil {
 		return err
 	}
@@ -1328,8 +1406,9 @@ func (a *Agent) forceCompact(ctx context.Context, focusTopic, reason string) (er
 
 func (a *Agent) callProviderWithRetry(ctx context.Context, req *ProviderRequest) (*ProviderResponse, error) {
 	ctx = a.withProviderRetryBudget(ctx)
-	primary := ModelTarget{Name: "primary", Model: req.Model, Provider: a.config.Provider}
-	cfg := a.config.Failover
+	agentCfg := a.Config()
+	primary := ModelTarget{Name: "primary", Model: req.Model, Provider: agentCfg.Provider}
+	cfg := agentCfg.Failover
 	if cfg != nil {
 		a.failoverMu.Lock()
 		if a.lastTarget != nil {
@@ -1406,7 +1485,7 @@ func (a *Agent) callTargetWithRetry(ctx context.Context, req *ProviderRequest, t
 		return resp, nil
 	}
 
-	cfg := a.config.RetryConfig
+	cfg := a.Config().RetryConfig
 	if cfg == nil || !IsRetryableError(err) {
 		return resp, err
 	}
@@ -1483,10 +1562,11 @@ func (a *Agent) callProvider(ctx context.Context, req *ProviderRequest, target M
 	if step := toolStepFromContext(ctx, a.registry); step != nil {
 		step.setModelDefinitions(targetReq.Tools)
 	}
+	streaming := a.Config().Streaming
 	startAttrs := []SpanAttribute{
 		Attr("model", targetReq.Model),
 		Attr("target", target.Name),
-		Attr("streaming", a.config.Streaming),
+		Attr("streaming", streaming),
 		Attr("tool_count", len(targetReq.Tools)),
 	}
 	// OpenTelemetry GenAI semantic convention attributes (request side).
@@ -1496,7 +1576,7 @@ func (a *Agent) callProvider(ctx context.Context, req *ProviderRequest, target M
 
 	var resp *ProviderResponse
 	var err error
-	if a.config.Streaming {
+	if streaming {
 		resp, err = a.runStreamingWithProvider(ctx, target.Provider, &targetReq)
 	} else {
 		resp, err = target.Provider.Complete(ctx, &targetReq)
@@ -1559,6 +1639,10 @@ func (a *Agent) runStreamingWithProvider(ctx context.Context, provider Provider,
 			return nil, ctx.Err()
 		case delta, ok := <-ch:
 			if !ok {
+				if ctx.Err() != nil {
+					reset(ctx.Err().Error())
+					return nil, ctx.Err()
+				}
 				goto buildResponse
 			}
 			if delta.Err != nil {
@@ -1785,7 +1869,6 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 		}
 	}
 	if interruptReason != nil {
-		a.interrupted = interruptReason
 		a.state.SetInterruptReason(interruptReason)
 		if err := a.appendCheckpoint(ctx); err != nil {
 			return err
@@ -1797,10 +1880,11 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []ToolCall) error {
 
 func (a *Agent) executeWithLoopHooks(ctx context.Context, calls []ToolCall, cb *ExecuteCallbacks) []ToolResult {
 	results := make([]ToolResult, len(calls))
+	cfg := a.Config()
 
 	for i, tc := range calls {
-		if a.config.BeforeToolCall != nil {
-			if override := a.config.BeforeToolCall(ctx, tc); override != nil && override.Block {
+		if cfg.BeforeToolCall != nil {
+			if override := cfg.BeforeToolCall(ctx, tc); override != nil && override.Block {
 				result := override.Result
 				if result == "" {
 					result = fmt.Sprintf("tool call blocked: %s", tc.Name)
@@ -1828,13 +1912,25 @@ func (a *Agent) executeWithLoopHooks(ctx context.Context, calls []ToolCall, cb *
 		if cb != nil && cb.OnStart != nil {
 			cb.OnStart(tc)
 		}
-		results[i] = a.executor.Execute(ctx, tc, a.state)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					results[i] = ToolResult{
+						ToolCallID: tc.ID,
+						ToolName:   tc.Name,
+						Result:     fmt.Sprintf("panic: %v", r),
+						Err:        fmt.Errorf("tool panic: %v", r),
+					}
+				}
+			}()
+			results[i] = a.executor.Execute(ctx, tc, a.state)
+		}()
 		if cb != nil && cb.OnEnd != nil {
 			cb.OnEnd(results[i])
 		}
 
-		if a.config.AfterToolCall != nil {
-			if modified := a.config.AfterToolCall(ctx, tc, &results[i]); modified != nil {
+		if cfg.AfterToolCall != nil {
+			if modified := cfg.AfterToolCall(ctx, tc, &results[i]); modified != nil {
 				results[i] = *modified
 			}
 		}
@@ -1861,15 +1957,15 @@ func (a *Agent) emit(ctx context.Context, event Event) {
 }
 
 func (a *Agent) tracer() Tracer {
-	if a.config.Tracer != nil {
-		return a.config.Tracer
+	if t := a.Config().Tracer; t != nil {
+		return t
 	}
 	return noopTracer{}
 }
 
 func (a *Agent) metrics() Metrics {
-	if a.config.Metrics != nil {
-		return a.config.Metrics
+	if m := a.Config().Metrics; m != nil {
+		return m
 	}
 	return noopMetrics{}
 }

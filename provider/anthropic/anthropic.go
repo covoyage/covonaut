@@ -1,12 +1,13 @@
 package anthropic
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"strings"
@@ -47,7 +48,7 @@ func New(cfg Config) *Provider {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+		client = util.NewStreamHTTPClient(60 * time.Second)
 	}
 	return &Provider{config: cfg, client: client}
 }
@@ -57,12 +58,20 @@ func New(cfg Config) *Provider {
 type apiRequest struct {
 	Model       string          `json:"model"`
 	MaxTokens   int64           `json:"max_tokens"`
-	System      string          `json:"system,omitempty"`
+	System      any             `json:"system,omitempty"`
 	Messages    []apiMessage    `json:"messages"`
 	Tools       []apiTool       `json:"tools,omitempty"`
 	Stream      bool            `json:"stream,omitempty"`
 	Temperature *float64        `json:"temperature,omitempty"`
 	Thinking    *thinkingConfig `json:"thinking,omitempty"`
+}
+
+// SystemBlock represents a structured system content block (used when prompt
+// caching markers are attached to system messages).
+type SystemBlock struct {
+	Type         string                        `json:"type"`
+	Text         string                        `json:"text"`
+	CacheControl *agentcore.CacheControlMarker `json:"cache_control,omitempty"`
 }
 
 type thinkingConfig struct {
@@ -84,7 +93,7 @@ type contentBlock struct {
 	Source       *imageSource                  `json:"source,omitempty"`      // image block
 	ID           string                        `json:"id,omitempty"`          // tool_use
 	Name         string                        `json:"name,omitempty"`        // tool_use
-	Input        any                           `json:"input,omitempty"`       // tool_use
+	Input        json.RawMessage               `json:"input,omitempty"`       // tool_use
 	ToolUseID    string                        `json:"tool_use_id,omitempty"` // tool_result
 	Content      any                           `json:"content,omitempty"`     // tool_result body: string, or multipart parts when the result carries images
 	CacheControl *agentcore.CacheControlMarker `json:"cache_control,omitempty"`
@@ -128,8 +137,39 @@ type streamEventData struct {
 }
 
 type messageDeltaData struct {
-	Type  string   `json:"type"`
-	Usage apiUsage `json:"usage"`
+	Type  string           `json:"type"`
+	Delta messageDeltaBody `json:"delta"`
+	Usage apiUsage         `json:"usage"`
+}
+
+type messageDeltaBody struct {
+	StopReason   string `json:"stop_reason"`
+	StopSequence string `json:"stop_sequence"`
+}
+
+type streamErrorData struct {
+	Type  string `json:"type"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+// NormalizeStopReason maps Anthropic stop_reason values to normalized
+// FinishReason strings.
+func NormalizeStopReason(raw string) string {
+	switch raw {
+	case "end_turn", "stop_sequence":
+		return "stop"
+	case "max_tokens":
+		return "length"
+	case "tool_use":
+		return "tool_calls"
+	case "refusal":
+		return "content_filter"
+	default:
+		return raw
+	}
 }
 
 type contentBlockStartData struct {
@@ -154,18 +194,57 @@ type blockDelta struct {
 
 // --- message conversion ---
 
+const maxCacheBreakpoints = 4
+
+// ConvertMessages converts agentcore messages into a joined system string and
+// Anthropic wire messages. Use ConvertMessagesWithSystem for structured system
+// prompt caching support.
 func ConvertMessages(msgs []agentcore.Message) (string, []apiMessage) {
-	var system string
+	system, out := ConvertMessagesWithSystem(msgs, "")
+	switch s := system.(type) {
+	case string:
+		return s, out
+	case []SystemBlock:
+		var parts []string
+		for _, sb := range s {
+			if sb.Text != "" {
+				parts = append(parts, sb.Text)
+			}
+		}
+		return strings.Join(parts, "\n\n"), out
+	default:
+		return "", out
+	}
+}
+
+// ConvertMessagesWithSystem converts agentcore messages into Anthropic wire
+// format, joining multiple system messages with "\n\n" and preserving
+// cache_control breakpoints (capped at 4 total across system and messages).
+// extraSystem, if non-empty, is appended to the system prompt.
+func ConvertMessagesWithSystem(msgs []agentcore.Message, extraSystem string) (any, []apiMessage) {
+	var systemBlocks []SystemBlock
+	hasSystemCache := false
+	breakpoints := 0
+
 	var out []apiMessage
 
 	for _, m := range msgs {
 		switch m.Role {
 		case agentcore.RoleSystem:
-			system = m.Content
+			if m.Content == "" {
+				continue
+			}
+			sb := SystemBlock{Type: "text", Text: m.Content}
+			if m.CacheControl != nil && breakpoints < maxCacheBreakpoints {
+				sb.CacheControl = m.CacheControl
+				hasSystemCache = true
+				breakpoints++
+			}
+			systemBlocks = append(systemBlocks, sb)
 
 		case agentcore.RoleUser:
 			blocks := BlocksFromUserMessage(m)
-			blocks = applyCacheControl(blocks, m.CacheControl)
+			blocks, breakpoints = applyCacheControl(blocks, m.CacheControl, breakpoints)
 			out = append(out, apiMessage{
 				Role:    "user",
 				Content: blocks,
@@ -191,16 +270,17 @@ func ConvertMessages(msgs []agentcore.Message) (string, []apiMessage) {
 				}
 			}
 			for _, tc := range m.ToolCalls {
-				var input any
-				_ = json.Unmarshal([]byte(tc.Arguments), &input)
 				am.Content = append(am.Content, contentBlock{
 					Type:  "tool_use",
 					ID:    tc.ID,
 					Name:  tc.Name,
-					Input: input,
+					Input: normalizeToolInput(tc.Arguments),
 				})
 			}
-			am.Content = applyCacheControl(am.Content, m.CacheControl)
+			if len(am.Content) == 0 {
+				continue
+			}
+			am.Content, breakpoints = applyCacheControl(am.Content, m.CacheControl, breakpoints)
 			out = append(out, am)
 
 		case agentcore.RoleTool:
@@ -238,6 +318,10 @@ func ConvertMessages(msgs []agentcore.Message) (string, []apiMessage) {
 				ToolUseID: m.ToolCallID,
 				Content:   body,
 			}
+			if m.CacheControl != nil && breakpoints < maxCacheBreakpoints {
+				result.CacheControl = m.CacheControl
+				breakpoints++
+			}
 			// Group consecutive tool results into a single user message.
 			if n := len(out); n > 0 && out[n-1].Role == "user" && len(out[n-1].Content) > 0 && out[n-1].Content[0].Type == "tool_result" {
 				out[n-1].Content = append(out[n-1].Content, result)
@@ -246,17 +330,42 @@ func ConvertMessages(msgs []agentcore.Message) (string, []apiMessage) {
 			}
 		}
 	}
+
+	if extraSystem != "" {
+		systemBlocks = append(systemBlocks, SystemBlock{Type: "text", Text: extraSystem})
+	}
+
+	var system any
+	if hasSystemCache {
+		system = systemBlocks
+	} else if len(systemBlocks) > 0 {
+		parts := make([]string, len(systemBlocks))
+		for i, sb := range systemBlocks {
+			parts[i] = sb.Text
+		}
+		system = strings.Join(parts, "\n\n")
+	}
 	return system, out
 }
 
-func applyCacheControl(blocks []contentBlock, cc *agentcore.CacheControlMarker) []contentBlock {
-	if cc == nil {
-		return blocks
+func normalizeToolInput(raw string) json.RawMessage {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" || !json.Valid([]byte(trimmed)) {
+		return json.RawMessage(`{}`)
 	}
-	for i := range blocks {
-		blocks[i].CacheControl = cc
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return json.RawMessage(`{}`)
 	}
-	return blocks
+	return json.RawMessage(trimmed)
+}
+
+func applyCacheControl(blocks []contentBlock, cc *agentcore.CacheControlMarker, used int) ([]contentBlock, int) {
+	if cc == nil || len(blocks) == 0 || used >= maxCacheBreakpoints {
+		return blocks, used
+	}
+	blocks[len(blocks)-1].CacheControl = cc
+	return blocks, used + 1
 }
 
 func BlocksFromUserMessage(m agentcore.Message) []contentBlock {
@@ -303,18 +412,19 @@ func ImageBlockFromContent(bl agentcore.ContentBlock) (contentBlock, bool) {
 }
 
 func ParseDataURL(raw string, fallbackMIME string) (data string, mime string, ok bool) {
-	if !strings.HasPrefix(raw, "data:") {
+	if len(raw) < 5 || !strings.EqualFold(raw[:5], "data:") {
 		return "", "", false
 	}
-	rest := strings.TrimPrefix(raw, "data:")
+	rest := raw[5:]
 	meta, encoded, found := strings.Cut(rest, ",")
 	if !found {
 		return "", "", false
 	}
-	if !strings.HasSuffix(meta, ";base64") {
+	params := strings.Split(meta, ";")
+	if len(params) == 0 || !strings.EqualFold(strings.TrimSpace(params[len(params)-1]), "base64") {
 		return "", "", false
 	}
-	mime = strings.TrimSuffix(meta, ";base64")
+	mime = strings.TrimSpace(params[0])
 	if mime == "" {
 		mime = fallbackMIME
 	}
@@ -387,6 +497,15 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 		defer httpResp.Body.Close()
 		defer close(ch)
 
+		send := func(sd agentcore.StreamDelta) bool {
+			select {
+			case ch <- sd:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
 		// Track block types by index to distinguish text vs tool_use deltas.
 		type blockInfo struct {
 			kind string
@@ -395,45 +514,53 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 		}
 		blocks := map[int64]*blockInfo{}
 
-		scanner := bufio.NewScanner(httpResp.Body)
-		var eventType string
-
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "event: ") {
-				eventType = strings.TrimPrefix(line, "event: ")
-				continue
-			}
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			data := strings.TrimPrefix(line, "data: ")
-
-			switch eventType {
-			case "message_start":
-				var ev struct {
-					Message apiResponse `json:"message"`
-				}
-				if err := json.Unmarshal([]byte(data), &ev); err != nil {
-					continue
-				}
-				usage := ev.Message.Usage.tokenUsage()
-				select {
-				case ch <- agentcore.StreamDelta{Usage: &usage}:
-				case <-ctx.Done():
+		reader := util.NewReader(httpResp.Body, 0, 0)
+		for {
+			ev, err := reader.Next()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
 					return
 				}
-			case "content_block_start":
-				var ev contentBlockStartData
-				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				send(agentcore.StreamDelta{Err: fmt.Errorf("anthropic stream: %w", err)})
+				return
+			}
+			data := ev.Data
+			eventType := ev.Event
+			if eventType == "" {
+				var peek streamEventData
+				if json.Unmarshal([]byte(data), &peek) == nil {
+					eventType = peek.Type
+				}
+			}
+
+			switch eventType {
+			case "error":
+				send(agentcore.StreamDelta{Err: agentcore.NewHTTPProviderFailure("anthropic", 0, []byte(data), httpResp.Header)})
+				return
+
+			case "message_start":
+				var msgEv struct {
+					Message apiResponse `json:"message"`
+				}
+				if err := json.Unmarshal([]byte(data), &msgEv); err != nil {
 					continue
 				}
-				cb := ev.ContentBlock
-				blocks[ev.Index] = &blockInfo{kind: cb.Type, id: cb.ID, name: cb.Name}
+				usage := msgEv.Message.Usage.tokenUsage()
+				if !send(agentcore.StreamDelta{Usage: &usage}) {
+					return
+				}
+
+			case "content_block_start":
+				var startEv contentBlockStartData
+				if err := json.Unmarshal([]byte(data), &startEv); err != nil {
+					continue
+				}
+				cb := startEv.ContentBlock
+				blocks[startEv.Index] = &blockInfo{kind: cb.Type, id: cb.ID, name: cb.Name}
 				if cb.Type == "tool_use" {
 					sd := agentcore.StreamDelta{
 						ToolCalls: []agentcore.ToolCallDelta{{
-							Index: ev.Index,
+							Index: startEv.Index,
 							ID:    cb.ID,
 							Name:  cb.Name,
 						}},
@@ -443,86 +570,82 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 							Name:       cb.Name,
 						}},
 					}
-					select {
-					case ch <- sd:
-					case <-ctx.Done():
+					if !send(sd) {
 						return
 					}
 				}
 
 			case "content_block_delta":
-				var ev contentBlockDeltaData
-				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				var deltaEv contentBlockDeltaData
+				if err := json.Unmarshal([]byte(data), &deltaEv); err != nil {
 					continue
 				}
-				bi := blocks[ev.Index]
+				bi := blocks[deltaEv.Index]
 				if bi == nil {
 					continue
 				}
 				var sd agentcore.StreamDelta
-				switch ev.Delta.Type {
+				switch deltaEv.Delta.Type {
 				case "text_delta":
-					sd.Content = ev.Delta.Text
-					if ev.Delta.Text != "" {
+					sd.Content = deltaEv.Delta.Text
+					if deltaEv.Delta.Text != "" {
 						sd.Blocks = []agentcore.ContentBlock{{
 							Kind: agentcore.BlockKindText,
-							Text: ev.Delta.Text,
+							Text: deltaEv.Delta.Text,
 						}}
 					}
 				case "thinking_delta":
-					if ev.Delta.Thinking != "" {
+					if deltaEv.Delta.Thinking != "" {
 						sd.Blocks = []agentcore.ContentBlock{{
 							Kind: agentcore.BlockKindThinking,
-							Text: ev.Delta.Thinking,
+							Text: deltaEv.Delta.Thinking,
 						}}
 					}
 				case "input_json_delta":
 					sd.ToolCalls = []agentcore.ToolCallDelta{{
-						Index:     ev.Index,
-						Arguments: ev.Delta.PartialJSON,
+						Index:     deltaEv.Index,
+						ID:        bi.id,
+						Name:      bi.name,
+						Arguments: deltaEv.Delta.PartialJSON,
 					}}
 					sd.Blocks = []agentcore.ContentBlock{{
-						Kind:      agentcore.BlockKindToolCall,
-						Arguments: ev.Delta.PartialJSON,
+						Kind:       agentcore.BlockKindToolCall,
+						ToolCallID: bi.id,
+						Name:       bi.name,
+						Arguments:  deltaEv.Delta.PartialJSON,
 					}}
 				case "signature_delta":
-					if ev.Delta.Signature != "" {
+					if deltaEv.Delta.Signature != "" {
 						sd.Blocks = []agentcore.ContentBlock{{
 							Kind:      agentcore.BlockKindThinking,
-							Signature: ev.Delta.Signature,
+							Signature: deltaEv.Delta.Signature,
 						}}
 					}
 				default:
 					continue
 				}
-				select {
-				case ch <- sd:
-				case <-ctx.Done():
+				if !send(sd) {
 					return
 				}
 
 			case "message_delta":
-				var ev messageDeltaData
-				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				var mdEv messageDeltaData
+				if err := json.Unmarshal([]byte(data), &mdEv); err != nil {
 					continue
 				}
-				if ev.Usage.OutputTokens > 0 {
-					usage := ev.Usage.tokenUsage()
-					sd := agentcore.StreamDelta{
-						Usage: &usage,
-					}
-					select {
-					case ch <- sd:
-					case <-ctx.Done():
-						return
-					}
+				usage := mdEv.Usage.tokenUsage()
+				sd := agentcore.StreamDelta{
+					Usage:        &usage,
+					FinishReason: NormalizeStopReason(mdEv.Delta.StopReason),
+				}
+				if !send(sd) {
+					return
 				}
 
 			case "message_stop":
+				send(agentcore.StreamDelta{Done: true})
 				return
 			}
-
-			eventType = ""
 		}
 	}()
 
@@ -532,14 +655,7 @@ func (p *Provider) Stream(ctx context.Context, req *agentcore.ProviderRequest) (
 // --- internal helpers ---
 
 func (p *Provider) buildRequest(req *agentcore.ProviderRequest, stream bool) apiRequest {
-	system, messages := ConvertMessages(req.Messages)
-	if instruction := structuredOutputInstruction(req.ResponseFormat); instruction != "" {
-		if system != "" {
-			system += "\n\n" + instruction
-		} else {
-			system = instruction
-		}
-	}
+	system, messages := ConvertMessagesWithSystem(req.Messages, structuredOutputInstruction(req.ResponseFormat))
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -554,10 +670,6 @@ func (p *Provider) buildRequest(req *agentcore.ProviderRequest, stream bool) api
 		Stream:    stream,
 		MaxTokens: maxTokens,
 	}
-	if req.Temperature > 0 {
-		t := req.Temperature
-		ar.Temperature = &t
-	}
 	if req.Thinking != nil {
 		ar.Thinking = &thinkingConfig{
 			Type:    "adaptive",
@@ -565,12 +677,17 @@ func (p *Provider) buildRequest(req *agentcore.ProviderRequest, stream bool) api
 			Effort:  string(req.Thinking.Effort),
 		}
 	}
+	if req.Temperature > 0 && (ar.Thinking == nil || req.Temperature == 1) {
+		t := req.Temperature
+		ar.Temperature = &t
+	}
 	return ar
 }
 
 func (p *Provider) parseResponse(resp apiResponse, format *agentcore.ResponseFormat) *agentcore.ProviderResponse {
 	pr := &agentcore.ProviderResponse{
-		Usage: resp.Usage.tokenUsage(),
+		Usage:        resp.Usage.tokenUsage(),
+		FinishReason: NormalizeStopReason(resp.StopReason),
 	}
 
 	var textParts []string
@@ -592,17 +709,20 @@ func (p *Provider) parseResponse(resp apiResponse, format *agentcore.ResponseFor
 				})
 			}
 		case "tool_use":
-			argsJSON, _ := json.Marshal(block.Input)
+			argsJSON := strings.TrimSpace(string(block.Input))
+			if argsJSON == "" || argsJSON == "null" {
+				argsJSON = "{}"
+			}
 			pr.ToolCalls = append(pr.ToolCalls, agentcore.ToolCall{
 				ID:        block.ID,
 				Name:      block.Name,
-				Arguments: string(argsJSON),
+				Arguments: argsJSON,
 			})
 			blocks = append(blocks, agentcore.ContentBlock{
 				Kind:       agentcore.BlockKindToolCall,
 				ToolCallID: block.ID,
 				Name:       block.Name,
-				Arguments:  string(argsJSON),
+				Arguments:  argsJSON,
 			})
 		}
 	}
@@ -638,6 +758,9 @@ func (p *Provider) doHTTP(ctx context.Context, body any) (*http.Response, error)
 	httpReq.Header.Set("x-api-key", p.config.APIKey)
 	httpReq.Header.Set("anthropic-version", p.config.Version)
 	for k, v := range p.config.ExtraHeaders {
+		if strings.EqualFold(k, "Content-Type") {
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 

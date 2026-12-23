@@ -16,8 +16,10 @@ import (
 // Everything in the middle is dropped.
 type TruncateEngine struct {
 	contextLength    int64
+	reserveTokens    int64
 	thresholdTokens  int64
 	thresholdPercent float64
+	autoCompactLimit int64
 	protectFirstN    int
 	keepRecentTokens int64
 	compressionCnt   int64
@@ -27,7 +29,9 @@ type TruncateEngine struct {
 func NewTruncateEngine(cfg ContextEngineConfig) ContextEngine {
 	return &TruncateEngine{
 		contextLength:    cfg.ContextWindow,
+		reserveTokens:    cfg.ReserveTokens,
 		thresholdPercent: cfg.CompressionThreshold,
+		autoCompactLimit: cfg.AutoCompactLimit,
 		protectFirstN:    cfg.ProtectFirstN,
 		keepRecentTokens: cfg.KeepRecentTokens,
 	}
@@ -53,12 +57,7 @@ func (e *TruncateEngine) OnSessionEnd() {}
 func (e *TruncateEngine) UpdateFromResponse(usage TokenUsage) {}
 
 func (e *TruncateEngine) ShouldCompact(msgs []Message, toolDefs []ToolDefinition, contextWindow int64) bool {
-	if contextWindow <= 0 {
-		return false
-	}
-	reserve := contextWindow / 4
-	estimated := EstimateMessagesTokens(msgs) + EstimateToolDefinitionsTokens(toolDefs)
-	return estimated > contextWindow-reserve
+	return shouldCompact(msgs, toolDefs, contextWindow, e.reserveTokens, e.thresholdPercent, e.autoCompactLimit, nil)
 }
 
 func (e *TruncateEngine) Compress(ctx context.Context, msgs []Message, focusTopic string) ([]Message, int64, error) {
@@ -69,6 +68,10 @@ func (e *TruncateEngine) Compress(ctx context.Context, msgs []Message, focusTopi
 	headProtect := int64(e.protectFirstN)
 	if headProtect <= 0 {
 		headProtect = 3
+	}
+	keepRecentTokens := e.keepRecentTokens
+	if keepRecentTokens <= 0 {
+		keepRecentTokens = 2000
 	}
 
 	// Find head boundary
@@ -95,7 +98,7 @@ func (e *TruncateEngine) Compress(ctx context.Context, msgs []Message, focusTopi
 			continue
 		}
 		msgLen := EstimateMessageTokens(msgs[i])
-		if accum+msgLen > e.keepRecentTokens && accum > 0 {
+		if accum+msgLen > keepRecentTokens && accum > 0 {
 			tailStart = int64(i + 1)
 			break
 		}

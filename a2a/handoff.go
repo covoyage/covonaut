@@ -51,6 +51,7 @@ func (e *RemoteHandoffExtension) Init(ctx context.Context, agent *agentcore.Agen
 func (e *RemoteHandoffExtension) Dispose() error { return nil }
 
 func (e *RemoteHandoffExtension) createRemoteHandoffTool(cfg RemoteHandoffConfig) *agentcore.Tool {
+	client := NewClient(cfg.URL)
 	return &agentcore.Tool{
 		Name:        "transfer_to_" + cfg.Name,
 		Description: fmt.Sprintf("Hand off to remote A2A agent %s. %s", cfg.Name, cfg.Description),
@@ -72,8 +73,6 @@ func (e *RemoteHandoffExtension) createRemoteHandoffTool(cfg RemoteHandoffConfig
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, err
 			}
-
-			client := NewClient(cfg.URL)
 
 			card, err := client.GetAgentCard(ctx)
 			if err != nil {
@@ -135,6 +134,7 @@ func (e *RemoteHandoffStreamExtension) Init(ctx context.Context, agent *agentcor
 func (e *RemoteHandoffStreamExtension) Dispose() error { return nil }
 
 func (e *RemoteHandoffStreamExtension) createStreamHandoffTool(cfg RemoteHandoffStreamConfig) *agentcore.Tool {
+	client := NewClient(cfg.URL)
 	return &agentcore.Tool{
 		Name:        "transfer_to_" + cfg.Name,
 		Description: fmt.Sprintf("Hand off to remote A2A agent %s (streaming). %s", cfg.Name, cfg.Description),
@@ -156,8 +156,6 @@ func (e *RemoteHandoffStreamExtension) createStreamHandoffTool(cfg RemoteHandoff
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, err
 			}
-
-			client := NewClient(cfg.URL)
 
 			stream, err := client.SendTaskSubscribe(ctx, SendTaskRequest{
 				ID:      generateTaskID(),

@@ -1,11 +1,11 @@
 package a2a
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/covoyage/covonaut/pkg/util"
 	"io"
 	"net/http"
 	"net/url"
@@ -70,18 +70,16 @@ func (c *V1Client) restSendStreamingMessage(ctx context.Context, req V1SendMessa
 		response.Body.Close()
 		return nil, fmt.Errorf("REST stream HTTP %d: %s", response.StatusCode, body)
 	}
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	return &V1TaskStream{body: response.Body, scanner: scanner, rest: true}, nil
+	return &V1TaskStream{body: response.Body, reader: util.NewReader(response.Body, 0, 0), rest: true}, nil
 }
 
 // restGetTask gets a task via REST GET /tasks/{id}.
 func (c *V1Client) restGetTask(ctx context.Context, req V1GetTaskRequest) (*V1Task, error) {
-	url := c.client.baseURL + "/tasks/" + req.ID
+	endpoint := c.client.baseURL + "/tasks/" + url.PathEscape(req.ID)
 	if req.HistoryLength != nil {
-		url += "?historyLength=" + strconv.Itoa(*req.HistoryLength)
+		endpoint += "?historyLength=" + strconv.Itoa(*req.HistoryLength)
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -140,9 +138,7 @@ func (c *V1Client) restSubscribeToTask(ctx context.Context, id string) (*V1TaskS
 		response.Body.Close()
 		return nil, fmt.Errorf("REST subscribe HTTP %d: %s", response.StatusCode, body)
 	}
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	return &V1TaskStream{body: response.Body, scanner: scanner, rest: true}, nil
+	return &V1TaskStream{body: response.Body, reader: util.NewReader(response.Body, 0, 0), rest: true}, nil
 }
 
 // restCreatePushConfig creates a push notification config via REST.

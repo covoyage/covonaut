@@ -153,7 +153,17 @@ func main() {
 
 	var busy atomic.Bool
 	var currentAgent atomic.Pointer[agentcore.Agent]
-	var currentThreadID string
+	var currentThreadID atomic.Pointer[string]
+	getThreadID := func() string {
+		if p := currentThreadID.Load(); p != nil {
+			return *p
+		}
+		return ""
+	}
+	setThreadID := func(id string) {
+		v := id
+		currentThreadID.Store(&v)
+	}
 
 	// appPtr is used inside OnSubmit before the app is created (Go two-phase
 	// init pattern — closures capture the pointer, not the value).
@@ -207,25 +217,28 @@ func main() {
 	}
 
 	switchConversation := func(ctx context.Context, threadID string, snapshot *session.ThreadSnapshot) error {
+		if snapshot == nil && appPtr != nil && threadID != "" {
+			if ts, ok := store.(threadStore); ok {
+				var err error
+				snapshot, err = ts.GetThread(ctx, threadID)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		agent, err := loadAgentForThread(ctx, threadID)
 		if err != nil {
 			return err
 		}
-		if prev := currentAgent.Load(); prev != nil {
+		prev := currentAgent.Swap(agent)
+		setThreadID(threadID)
+		if prev != nil {
 			prev.Close()
 		}
-		currentAgent.Store(agent)
-		currentThreadID = threadID
 		if appPtr != nil {
 			agentadapter.BindAgent(appPtr, agent)
 			if snapshot != nil {
 				renderThread(snapshot)
-			} else if ts, ok := store.(threadStore); ok && threadID != "" {
-				thread, err := ts.GetThread(ctx, threadID)
-				if err != nil {
-					return err
-				}
-				renderThread(thread)
 			} else {
 				appPtr.History().Clear()
 			}
@@ -243,10 +256,11 @@ func main() {
 
 	saveCurrentConversation := func(ctx context.Context) error {
 		ag := currentAgent.Load()
-		if ag == nil || store == nil || currentThreadID == "" {
+		threadID := getThreadID()
+		if ag == nil || store == nil || threadID == "" {
 			return nil
 		}
-		return ag.SaveState(ctx, currentThreadID)
+		return ag.SaveState(ctx, threadID)
 	}
 
 	applyThinking := func(cfg *agentcore.Config, thinking *agentcore.ThinkingConfig) {
@@ -363,8 +377,8 @@ func main() {
 				appPtr.PrintError(err)
 				return
 			}
-			if currentThreadID != "" {
-				appPtr.PrintSystem(fmt.Sprintf("started new thread: %s", currentThreadID))
+			if tid := getThreadID(); tid != "" {
+				appPtr.PrintSystem(fmt.Sprintf("started new thread: %s", tid))
 			} else {
 				appPtr.PrintSystem("started new conversation")
 			}
@@ -375,7 +389,8 @@ func main() {
 				return
 			}
 			ts, ok := store.(threadStore)
-			if !ok || currentThreadID == "" {
+			tid := getThreadID()
+			if !ok || tid == "" {
 				appPtr.PrintSystem("branching requires a session-backed store and an active thread")
 				return
 			}
@@ -383,7 +398,7 @@ func main() {
 				appPtr.PrintError(fmt.Errorf("save current thread: %w", err))
 				return
 			}
-			thread, err := ts.BranchThread(context.Background(), currentThreadID, "")
+			thread, err := ts.BranchThread(context.Background(), tid, "")
 			if err != nil {
 				appPtr.PrintError(err)
 				return
@@ -402,8 +417,8 @@ func main() {
 			if err := saveCurrentConversation(context.Background()); err != nil {
 				appPtr.PrintError(fmt.Errorf("save state: %w", err))
 			} else {
-				if currentThreadID != "" {
-					appPtr.PrintSystem(fmt.Sprintf("thread saved: %s", currentThreadID))
+				if tid := getThreadID(); tid != "" {
+					appPtr.PrintSystem(fmt.Sprintf("thread saved: %s", tid))
 				} else {
 					appPtr.PrintSystem("conversation saved")
 				}
@@ -498,8 +513,8 @@ func main() {
 	if err := startNewConversation(context.Background()); err != nil {
 		log.Fatalf("start conversation: %v", err)
 	}
-	if currentThreadID != "" {
-		app.PrintSystem(fmt.Sprintf("active thread: %s", currentThreadID))
+	if tid := getThreadID(); tid != "" {
+		app.PrintSystem(fmt.Sprintf("active thread: %s", tid))
 	}
 	printThinkingStatus()
 

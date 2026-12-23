@@ -22,17 +22,33 @@ import (
 
 // Server exposes an Agent as an HTTP/SSE API.
 type Server struct {
-	mu       sync.RWMutex
-	config   agentcore.Config
-	eventBus *agentcore.EventBus
-	cors     CORSConfig
-	srv      *http.Server
+	mu                  sync.RWMutex
+	config              agentcore.Config
+	eventBus            *agentcore.EventBus
+	cors                CORSConfig
+	authToken           string
+	allowUnauthSkillAPI bool
+	srv                 *http.Server
 
-	agentPool sync.Map // threadID -> *agentcore.Agent; cached agents for reuse
-	poolMu    sync.Mutex
-	poolLimit int
+	poolMu      sync.Mutex
+	poolClosed  bool
+	agentPool   map[string]*pooledAgent // threadID -> cached agent entry
+	threadGates map[string]*threadGate  // threadID -> per-thread serialization gate
+	poolLimit   int
 
 	maxRequestBodyBytes int64
+}
+
+type pooledAgent struct {
+	threadID string
+	agent    *agentcore.Agent
+	inUse    bool
+	retired  bool
+}
+
+type threadGate struct {
+	ch   chan struct{}
+	refs int
 }
 
 type CORSConfig struct {
@@ -118,8 +134,40 @@ func New(cfg agentcore.Config) *Server {
 	return &Server{
 		config:              cfg,
 		eventBus:            agentcore.NewEventBus(),
+		agentPool:           make(map[string]*pooledAgent),
+		threadGates:         make(map[string]*threadGate),
 		poolLimit:           64,
 		maxRequestBodyBytes: defaultMaxRequestBodyBytes,
+	}
+}
+
+// SetAuthToken configures an optional Bearer token protecting /api/chat,
+// /api/threads*, /api/states*, and /agui/{path}. Passing an empty string
+// disables that middleware.
+func (s *Server) SetAuthToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authToken = strings.TrimSpace(token)
+}
+
+// SetAllowUnauthenticatedSkillAPI explicitly opts in to serving /api/skills*
+// without SkillAPIAuthToken. By default, /api/skills* fails closed with 401
+// when SkillAPIAuthToken is empty.
+func (s *Server) SetAllowUnauthenticatedSkillAPI(allow bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowUnauthSkillAPI = allow
+}
+
+// SetCORS configures the CORS policy used by Handler().
+func (s *Server) SetCORS(cfg CORSConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cors = CORSConfig{
+		AllowOrigins:     agentcore.CloneStringSlice(cfg.AllowOrigins),
+		AllowMethods:     agentcore.CloneStringSlice(cfg.AllowMethods),
+		AllowHeaders:     agentcore.CloneStringSlice(cfg.AllowHeaders),
+		AllowCredentials: cfg.AllowCredentials,
 	}
 }
 
@@ -164,39 +212,71 @@ func (s *Server) OnAll(h agentcore.EventHandler) func() { return s.eventBus.OnAl
 func (s *Server) EmitEvent(e agentcore.Event)           { s.eventBus.Emit(e) }
 func (s *Server) Close() {
 	s.eventBus.Close()
-	s.agentPool.Range(func(key, value any) bool {
-		if agent, ok := value.(*agentcore.Agent); ok {
-			agent.Close()
+	s.poolMu.Lock()
+	s.poolClosed = true
+	var toClose []*agentcore.Agent
+	for key, entry := range s.agentPool {
+		delete(s.agentPool, key)
+		if entry.inUse {
+			entry.retired = true
+		} else if entry.agent != nil {
+			entry.retired = true
+			toClose = append(toClose, entry.agent)
 		}
-		s.agentPool.Delete(key)
-		return true
-	})
+	}
+	s.poolMu.Unlock()
+	for _, agent := range toClose {
+		agent.Close()
+	}
 }
 
 // Handler returns an http.Handler wired with all routes.
 // Mount it on your own mux or pass directly to http.ListenAndServe.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/chat", s.handleChat)
+	mux.Handle("POST /api/chat", s.requireAPIAuth(http.HandlerFunc(s.handleChat)))
 	mux.HandleFunc("GET /api/skills", s.handleListSkills)
 	mux.HandleFunc("GET /api/skills/diagnostics", s.handleSkillDiagnostics)
 	mux.HandleFunc("GET /api/skills/events", s.handleSkillEvents)
 	mux.HandleFunc("GET /api/skills/status", s.handleSkillStatus)
 	mux.HandleFunc("POST /api/skills/reload", s.handleReloadSkills)
-	mux.HandleFunc("POST /api/threads", s.handleCreateThread)
-	mux.HandleFunc("GET /api/threads", s.handleListThreads)
-	mux.HandleFunc("GET /api/threads/{key}", s.handleGetThread)
-	mux.HandleFunc("GET /api/threads/{key}/config", s.handleGetThreadConfig)
-	mux.HandleFunc("PUT /api/threads/{key}/config", s.handlePutThreadConfig)
-	mux.HandleFunc("GET /api/threads/{key}/thinking", s.handleGetThreadThinking)
-	mux.HandleFunc("PUT /api/threads/{key}/thinking", s.handlePutThreadThinking)
-	mux.HandleFunc("POST /api/threads/{key}/branch", s.handleBranchThread)
-	mux.HandleFunc("DELETE /api/threads/{key}", s.handleDeleteThread)
-	mux.HandleFunc("GET /api/states", s.handleListStates)
-	mux.HandleFunc("GET /api/states/{key}", s.handleGetState)
-	mux.HandleFunc("DELETE /api/states/{key}", s.handleDeleteState)
-	mux.Handle("/agui/{path}", s.aguiHandler())
-	return withCORS(mux, s.cors)
+	mux.Handle("POST /api/threads", s.requireAPIAuth(http.HandlerFunc(s.handleCreateThread)))
+	mux.Handle("GET /api/threads", s.requireAPIAuth(http.HandlerFunc(s.handleListThreads)))
+	mux.Handle("GET /api/threads/{key}", s.requireAPIAuth(http.HandlerFunc(s.handleGetThread)))
+	mux.Handle("GET /api/threads/{key}/config", s.requireAPIAuth(http.HandlerFunc(s.handleGetThreadConfig)))
+	mux.Handle("PUT /api/threads/{key}/config", s.requireAPIAuth(http.HandlerFunc(s.handlePutThreadConfig)))
+	mux.Handle("GET /api/threads/{key}/thinking", s.requireAPIAuth(http.HandlerFunc(s.handleGetThreadThinking)))
+	mux.Handle("PUT /api/threads/{key}/thinking", s.requireAPIAuth(http.HandlerFunc(s.handlePutThreadThinking)))
+	mux.Handle("POST /api/threads/{key}/branch", s.requireAPIAuth(http.HandlerFunc(s.handleBranchThread)))
+	mux.Handle("DELETE /api/threads/{key}", s.requireAPIAuth(http.HandlerFunc(s.handleDeleteThread)))
+	mux.Handle("GET /api/states", s.requireAPIAuth(http.HandlerFunc(s.handleListStates)))
+	mux.Handle("GET /api/states/{key}", s.requireAPIAuth(http.HandlerFunc(s.handleGetState)))
+	mux.Handle("DELETE /api/states/{key}", s.requireAPIAuth(http.HandlerFunc(s.handleDeleteState)))
+	mux.Handle("/agui/{path}", s.requireAPIAuth(s.aguiHandler()))
+	s.mu.RLock()
+	corsCfg := s.cors
+	s.mu.RUnlock()
+	return withCORS(mux, corsCfg)
+}
+
+func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		token := s.authToken
+		s.mu.RUnlock()
+		if token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		expected := "Bearer " + token
+		if subtle.ConstantTimeCompare([]byte(auth), []byte(expected)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="api"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid authorization"})
+	})
 }
 
 func (s *Server) aguiHandler() http.Handler {
@@ -204,8 +284,11 @@ func (s *Server) aguiHandler() http.Handler {
 }
 
 func (s *Server) ListenAndServe(addr string) error {
-	s.srv = s.newHTTPServer(addr)
-	return s.srv.ListenAndServe()
+	srv := s.newHTTPServer(addr)
+	s.mu.Lock()
+	s.srv = srv
+	s.mu.Unlock()
+	return srv.ListenAndServe()
 }
 
 func (s *Server) newHTTPServer(addr string) *http.Server {
@@ -220,11 +303,16 @@ func (s *Server) newHTTPServer(addr string) *http.Server {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.Close()
-	if s.srv == nil {
-		return nil
+	s.mu.Lock()
+	srv := s.srv
+	s.srv = nil
+	s.mu.Unlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
 	}
-	return s.srv.Shutdown(ctx)
+	s.Close()
+	return err
 }
 
 // --- request / response types ---
@@ -272,7 +360,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncChat(w http.ResponseWriter, r *http.Request, req ChatRequest) {
-	agent, err := s.loadAgent(r.Context(), req.ThreadID, requestCallConfig(req))
+	unlock, err := s.acquireThread(r.Context(), req.ThreadID)
+	if err != nil {
+		writeJSON(w, http.StatusRequestTimeout, ChatResponse{
+			ThreadID: req.ThreadID,
+			Error:    err.Error(),
+		})
+		return
+	}
+	defer unlock()
+
+	agent, entry, err := s.loadAgent(r.Context(), req.ThreadID, requestCallConfig(req))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ChatResponse{
 			ThreadID: req.ThreadID,
@@ -285,7 +383,7 @@ func (s *Server) handleSyncChat(w http.ResponseWriter, r *http.Request, req Chat
 	if saveErr := s.saveAgentState(r.Context(), agent, req.ThreadID); saveErr != nil && err == nil {
 		err = saveErr
 	}
-	s.releaseAgent(agent, req.ThreadID)
+	s.releaseAgent(agent, entry, req.ThreadID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ChatResponse{
 			ThreadID: req.ThreadID,
@@ -303,11 +401,17 @@ func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request, req Ch
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	unlock, err := s.acquireThread(r.Context(), req.ThreadID)
+	if err != nil {
+		writeJSON(w, http.StatusRequestTimeout, ChatResponse{
+			ThreadID: req.ThreadID,
+			Error:    err.Error(),
+		})
+		return
+	}
+	defer unlock()
 
-	agent, err := s.loadAgent(r.Context(), req.ThreadID, requestCallConfig(req))
+	agent, entry, err := s.loadAgent(r.Context(), req.ThreadID, requestCallConfig(req))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ChatResponse{
 			ThreadID: req.ThreadID,
@@ -315,6 +419,10 @@ func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request, req Ch
 		})
 		return
 	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 
 	// dead marks the connection as unwritable (client disconnect, marshal
 	// failure, underlying write error). Once set, subsequent writeSSE calls
@@ -366,7 +474,7 @@ func (s *Server) handleStreamChat(w http.ResponseWriter, r *http.Request, req Ch
 		runErr = saveErr
 	}
 	unregister() // detach BEFORE releasing — see comment above
-	s.releaseAgent(agent, req.ThreadID)
+	s.releaseAgent(agent, entry, req.ThreadID)
 
 	done := StreamDoneEvent{
 		Schema:   streamSchemaChatDone,
@@ -516,16 +624,28 @@ func (s *Server) handleSkillEvents(w http.ResponseWriter, r *http.Request) {
 	writeSSE("skills_snapshot", skillSnapshotEventPayload(s.snapshotConfig()))
 
 	ch := make(chan agentcore.Event, 8)
-	s.On(agentcore.EventSkillsReloaded, func(e agentcore.Event) {
+	unsub := s.On(agentcore.EventSkillsReloaded, func(e agentcore.Event) {
 		select {
 		case ch <- e:
 		default:
 		}
 	})
+	defer unsub()
 
-	fmt.Fprint(w, ": connected\n\n")
-	flusher.Flush()
+	mu.Lock()
+	if !dead.Load() {
+		if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+			dead.Store(true)
+			mu.Unlock()
+			return
+		}
+		flusher.Flush()
+	}
+	mu.Unlock()
 	for {
+		if dead.Load() {
+			return
+		}
 		select {
 		case <-r.Context().Done():
 			return
@@ -784,21 +904,66 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func (s *Server) loadAgent(ctx context.Context, threadID string, callCfg *agentcore.CallConfig) (*agentcore.Agent, error) {
-	if threadID != "" && callCfg == nil {
-		if cached, ok := s.agentPool.Load(threadID); ok {
-			if agent, ok := cached.(*agentcore.Agent); ok {
-				if ts, ok := s.threadStore(); ok {
-					if threadCfg, hasCfg, err := ts.GetThreadConfig(ctx, threadID); err == nil && hasCfg {
-						agent.ApplyCallConfig(threadCfg)
-					}
-				}
-				if err := agent.LoadState(ctx, threadID); err == nil {
-					return agent, nil
-				}
-				s.agentPool.Delete(threadID)
-				agent.Close()
+func (s *Server) acquireThread(ctx context.Context, threadID string) (func(), error) {
+	if threadID == "" {
+		return func() {}, nil
+	}
+	s.poolMu.Lock()
+	gate := s.threadGates[threadID]
+	if gate == nil {
+		gate = &threadGate{ch: make(chan struct{}, 1)}
+		s.threadGates[threadID] = gate
+	}
+	gate.refs++
+	s.poolMu.Unlock()
+
+	select {
+	case gate.ch <- struct{}{}:
+		return func() {
+			<-gate.ch
+			s.poolMu.Lock()
+			gate.refs--
+			if gate.refs == 0 && s.threadGates[threadID] == gate {
+				delete(s.threadGates, threadID)
 			}
+			s.poolMu.Unlock()
+		}, nil
+	case <-ctx.Done():
+		s.poolMu.Lock()
+		gate.refs--
+		if gate.refs == 0 && s.threadGates[threadID] == gate {
+			delete(s.threadGates, threadID)
+		}
+		s.poolMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Server) loadAgent(ctx context.Context, threadID string, callCfg *agentcore.CallConfig) (*agentcore.Agent, *pooledAgent, error) {
+	if threadID != "" && callCfg == nil {
+		s.poolMu.Lock()
+		entry := s.agentPool[threadID]
+		if entry != nil && !entry.inUse && !entry.retired && !s.poolClosed {
+			entry.inUse = true
+			s.poolMu.Unlock()
+			if ts, ok := s.threadStore(); ok {
+				if threadCfg, hasCfg, err := ts.GetThreadConfig(ctx, threadID); err == nil && hasCfg {
+					entry.agent.ApplyCallConfig(threadCfg)
+				}
+			}
+			if err := entry.agent.LoadState(ctx, threadID); err == nil {
+				return entry.agent, entry, nil
+			}
+			s.poolMu.Lock()
+			entry.inUse = false
+			entry.retired = true
+			if s.agentPool[threadID] == entry {
+				delete(s.agentPool, threadID)
+			}
+			s.poolMu.Unlock()
+			entry.agent.Close()
+		} else {
+			s.poolMu.Unlock()
 		}
 	}
 
@@ -807,38 +972,84 @@ func (s *Server) loadAgent(ctx context.Context, threadID string, callCfg *agentc
 	if ts, ok := s.threadStore(); ok {
 		provider = ts
 	}
-	return agentcore.LoadAgent(ctx, cfg, agentcore.LoadAgentOptions{
+	agent, err := agentcore.LoadAgent(ctx, cfg, agentcore.LoadAgentOptions{
 		ThreadID:          threadID,
 		CallCfg:           callCfg,
 		ThreadCfgProvider: provider,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return agent, nil, nil
 }
 
-func (s *Server) releaseAgent(agent *agentcore.Agent, threadID string) {
+func (s *Server) releaseAgent(agent *agentcore.Agent, entry *pooledAgent, threadID string) {
+	if agent == nil {
+		return
+	}
+	if entry != nil {
+		s.poolMu.Lock()
+		entry.inUse = false
+		shouldClose := entry.retired || s.poolClosed || threadID == ""
+		if shouldClose && s.agentPool[threadID] == entry {
+			delete(s.agentPool, threadID)
+		}
+		s.poolMu.Unlock()
+		if shouldClose {
+			agent.Close()
+		}
+		return
+	}
 	if threadID == "" {
 		agent.Close()
 		return
 	}
+	var toClose *agentcore.Agent
 	s.poolMu.Lock()
-	count := 0
-	s.agentPool.Range(func(_, _ any) bool {
-		count++
-		return count < s.poolLimit
-	})
-	if count >= s.poolLimit {
-		s.agentPool.Range(func(key, value any) bool {
-			if a, ok := value.(*agentcore.Agent); ok {
-				a.Close()
-			}
-			s.agentPool.Delete(key)
-			return false
-		})
+	if s.poolClosed {
+		s.poolMu.Unlock()
+		agent.Close()
+		return
 	}
+	if prev := s.agentPool[threadID]; prev != nil {
+		if prev.inUse {
+			// Never close or overwrite an entry currently checked out by another caller.
+			s.poolMu.Unlock()
+			agent.Close()
+			return
+		}
+		prev.retired = true
+		toClose = prev.agent
+		s.agentPool[threadID] = &pooledAgent{threadID: threadID, agent: agent}
+		s.poolMu.Unlock()
+		if toClose != nil {
+			toClose.Close()
+		}
+		return
+	}
+	if len(s.agentPool) >= s.poolLimit {
+		evicted := false
+		for key, candidate := range s.agentPool {
+			if candidate.inUse {
+				continue
+			}
+			candidate.retired = true
+			toClose = candidate.agent
+			delete(s.agentPool, key)
+			evicted = true
+			break
+		}
+		if !evicted {
+			// All pooled entries are actively in use; close this extra instance.
+			s.poolMu.Unlock()
+			agent.Close()
+			return
+		}
+	}
+	s.agentPool[threadID] = &pooledAgent{threadID: threadID, agent: agent}
 	s.poolMu.Unlock()
-
-	if prev, loaded := s.agentPool.LoadOrStore(threadID, agent); loaded {
-		prev.(*agentcore.Agent).Close()
-		s.agentPool.Store(threadID, agent)
+	if toClose != nil {
+		toClose.Close()
 	}
 }
 
@@ -964,7 +1175,15 @@ func (s *Server) authorizeSkillAPI(w http.ResponseWriter, r *http.Request, reloa
 	}
 	token := strings.TrimSpace(cfg.SkillAPIAuthToken)
 	if token == "" {
-		return true
+		s.mu.RLock()
+		allowUnauth := s.allowUnauthSkillAPI
+		s.mu.RUnlock()
+		if allowUnauth {
+			return true
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="skills"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "skill API authentication required"})
+		return false
 	}
 	if r == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing authorization"})
@@ -1147,32 +1366,39 @@ func withCORS(next http.Handler, cfg CORSConfig) http.Handler {
 	}
 	headers := cfg.AllowHeaders
 	if len(headers) == 0 {
-		headers = []string{"Content-Type"}
+		headers = []string{"Content-Type", "Authorization"}
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if len(origins) == 1 && origins[0] == "*" && !cfg.AllowCredentials {
+		allowWildcard := len(origins) == 1 && origins[0] == "*" && !cfg.AllowCredentials
+		originAllowed := false
+		if allowWildcard {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
+			originAllowed = true
 		} else if origin != "" {
-			// Note: a bare "*" entry only grants a match when credentials are not
-			// allowed. Reflecting an arbitrary Origin while also sending
-			// Access-Control-Allow-Credentials: true would let any site make
-			// credentialed requests, defeating CORS protection.
+			// A bare "*" entry never grants access when credentials are enabled.
 			for _, allowed := range origins {
 				if allowed == origin || (allowed == "*" && !cfg.AllowCredentials) {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Vary", "Origin")
+					originAllowed = true
 					break
 				}
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", strings.Join(methods, ", "))
-		w.Header().Set("Access-Control-Allow-Headers", strings.Join(headers, ", "))
-		if cfg.AllowCredentials {
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		if originAllowed {
+			w.Header().Set("Access-Control-Allow-Methods", strings.Join(methods, ", "))
+			w.Header().Set("Access-Control-Allow-Headers", strings.Join(headers, ", "))
+			if cfg.AllowCredentials && !allowWildcard && origin != "" {
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !originAllowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -1183,6 +1409,16 @@ func withCORS(next http.Handler, cfg CORSConfig) http.Handler {
 // SSEKeepAlive sends periodic comment lines to prevent proxy/browser timeouts.
 // Call this in a goroutine and cancel the context when the stream ends.
 func SSEKeepAlive(ctx context.Context, w http.ResponseWriter, interval time.Duration) {
+	var mu sync.Mutex
+	SSEKeepAliveLocked(ctx, w, &mu, interval)
+}
+
+// SSEKeepAliveLocked sends periodic SSE keepalive comments while synchronizing
+// writes and flushes with mu, exiting immediately on write error.
+func SSEKeepAliveLocked(ctx context.Context, w http.ResponseWriter, mu sync.Locker, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return
@@ -1194,8 +1430,19 @@ func SSEKeepAlive(ctx context.Context, w http.ResponseWriter, interval time.Dura
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			fmt.Fprintf(w, ": keepalive\n\n")
-			flusher.Flush()
+			if mu != nil {
+				mu.Lock()
+			}
+			_, err := fmt.Fprintf(w, ": keepalive\n\n")
+			if err == nil {
+				flusher.Flush()
+			}
+			if mu != nil {
+				mu.Unlock()
+			}
+			if err != nil {
+				return
+			}
 		}
 	}
 }

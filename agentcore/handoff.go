@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -157,7 +158,14 @@ func (a *Agent) handleTransfer(ctx context.Context, handoff *PendingHandoff) (st
 		Err:         err,
 	})
 
-	a.state.SetStatus(StatusFinished)
+	if err == nil {
+		a.state.SetStatus(StatusFinished)
+	} else {
+		a.state.SetStatus(target.state.Status())
+		if a.state.Status() == StatusRunning || a.state.Status() == StatusIdle {
+			a.state.SetStatus(StatusError)
+		}
+	}
 	return output, err
 }
 
@@ -172,40 +180,51 @@ func (a *Agent) inheritRuntime(target *Agent) {
 		target.registry.Register(t)
 	}
 
-	// Re-register source extensions on target.
-	if len(a.config.Extensions) > 0 {
-		if err := target.extensions.Register(context.Background(), target, a.config.Extensions...); err != nil {
+	a.configMu.RLock()
+	srcExts := append([]Extension(nil), a.config.Extensions...)
+	srcMW := append([]Middleware(nil), a.config.Middleware...)
+	srcBefore := append([]BeforeHook(nil), a.config.GlobalBefore...)
+	srcAfter := append([]AfterHook(nil), a.config.GlobalAfter...)
+	srcLifecycle := a.config.Lifecycle
+	srcTransform := a.config.TransformContext
+	a.configMu.RUnlock()
+
+	// Re-register source extensions on target as borrowed so closing target
+	// does not dispose the source agent's live extensions.
+	if len(srcExts) > 0 {
+		if err := target.extensions.registerBorrowed(context.Background(), target, srcExts...); err != nil {
 			target.initErr = fmt.Errorf("initialize inherited extensions: %w", err)
 		}
 	}
 
 	// Merge config-level runtime state.
 	target.configMu.Lock()
-	defer target.configMu.Unlock()
-
-	if len(a.config.Middleware) > 0 {
-		target.config.Middleware = append(target.config.Middleware, a.config.Middleware...)
+	if len(srcMW) > 0 {
+		target.config.Middleware = append(target.config.Middleware, srcMW...)
 	}
-	if len(a.config.GlobalBefore) > 0 {
-		target.config.GlobalBefore = append(target.config.GlobalBefore, a.config.GlobalBefore...)
+	if len(srcBefore) > 0 {
+		target.config.GlobalBefore = append(target.config.GlobalBefore, srcBefore...)
 	}
-	if len(a.config.GlobalAfter) > 0 {
-		target.config.GlobalAfter = append(target.config.GlobalAfter, a.config.GlobalAfter...)
+	if len(srcAfter) > 0 {
+		target.config.GlobalAfter = append(target.config.GlobalAfter, srcAfter...)
 	}
-	if a.config.Lifecycle != nil {
-		target.config.Lifecycle = appendLifecycleHook(target.config.Lifecycle, a.config.Lifecycle)
+	if srcLifecycle != nil {
+		target.config.Lifecycle = appendLifecycleHook(target.config.Lifecycle, srcLifecycle)
 	}
-	if a.config.TransformContext != nil {
+	if srcTransform != nil {
 		prev := target.config.TransformContext
 		target.config.TransformContext = func(ctx context.Context, msgs []Message) []Message {
 			if prev != nil {
 				msgs = prev(ctx, msgs)
 			}
-			return a.config.TransformContext(ctx, msgs)
+			return srcTransform(ctx, msgs)
 		}
 	}
+	target.configMu.Unlock()
+
+	target.rebuildExecutor()
 }
 
 func isHandoffTool(name string) bool {
-	return len(name) > 13 && name[:13] == "transfer_to_"
+	return strings.HasPrefix(name, "transfer_to_")
 }

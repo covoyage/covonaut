@@ -14,3 +14,7 @@ func newShellCommand(command string) *exec.Cmd {
 	}
 	return exec.Command(shell, "-c", command)
 }
+
+func platformCommandAllowed(_ string, _, _ []string) error {
+	return nil
+}

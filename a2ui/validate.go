@@ -1,6 +1,9 @@
 package a2ui
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // ValidationError describes a single structural problem with an A2UI message or
 // surface tree. Its JSON form matches the protocol's standard validation error
@@ -59,10 +62,15 @@ func ValidateEnvelope(env Envelope, cat *Catalog) []ValidationError {
 		if m.SurfaceID == "" {
 			errs = append(errs, validationErr("", "/updateComponents/surfaceId", "surfaceId is required"))
 		}
+		seen := make(map[string]int, len(m.Components))
 		for i, c := range m.Components {
 			base := fmt.Sprintf("/updateComponents/components/%d", i)
 			if c.ID == "" {
 				errs = append(errs, validationErr(m.SurfaceID, base+"/id", "component id is required"))
+			} else if prev, dup := seen[c.ID]; dup {
+				errs = append(errs, validationErr(m.SurfaceID, base+"/id", "duplicate component id %q (already defined at index %d)", c.ID, prev))
+			} else {
+				seen[c.ID] = i
 			}
 			if c.Type == "" {
 				errs = append(errs, validationErr(m.SurfaceID, base+"/component", "component type is required"))
@@ -71,11 +79,17 @@ func ValidateEnvelope(env Envelope, cat *Catalog) []ValidationError {
 			if cat != nil && !cat.HasComponent(c.Type) {
 				errs = append(errs, validationErr(m.SurfaceID, base+"/component", "unknown component type %q", c.Type))
 			}
+			if cat != nil {
+				errs = append(errs, validateFunctionCalls(m.SurfaceID, base, c.Props, cat)...)
+			}
 		}
 	case KindUpdateDataModel:
 		m := env.UpdateDataModel
 		if m.SurfaceID == "" {
 			errs = append(errs, validationErr("", "/updateDataModel/surfaceId", "surfaceId is required"))
+		}
+		if errMsg := validateJSONPointer(m.Path); errMsg != "" {
+			errs = append(errs, validationErr(m.SurfaceID, "/updateDataModel/path", "%s", errMsg))
 		}
 	case KindDeleteSurface:
 		m := env.DeleteSurface
@@ -86,10 +100,74 @@ func ValidateEnvelope(env Envelope, cat *Catalog) []ValidationError {
 	return errs
 }
 
+func validateJSONPointer(path string) string {
+	if path == "" || path == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Sprintf("invalid JSON pointer %q: must be empty or start with '/'", path)
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] == '~' {
+			if i+1 >= len(path) || (path[i+1] != '0' && path[i+1] != '1') {
+				return fmt.Sprintf("invalid JSON pointer escape in %q", path)
+			}
+			i++
+		}
+	}
+	return ""
+}
+
+func validateFunctionCalls(surfaceID, path string, v any, cat *Catalog) []ValidationError {
+	if cat == nil || v == nil {
+		return nil
+	}
+	var errs []ValidationError
+	switch x := v.(type) {
+	case Dynamic:
+		if x.Function != nil {
+			if x.Function.CallName != "" && !cat.HasFunction(x.Function.CallName) {
+				errs = append(errs, validationErr(surfaceID, path, "unknown function %q", x.Function.CallName))
+			}
+			errs = append(errs, validateFunctionCalls(surfaceID, path+"/args", x.Function.Args, cat)...)
+		}
+	case FunctionCall:
+		if x.CallName != "" && !cat.HasFunction(x.CallName) {
+			errs = append(errs, validationErr(surfaceID, path, "unknown function %q", x.CallName))
+		}
+		errs = append(errs, validateFunctionCalls(surfaceID, path+"/args", x.Args, cat)...)
+	case *FunctionCall:
+		if x != nil {
+			errs = append(errs, validateFunctionCalls(surfaceID, path, *x, cat)...)
+		}
+	case Action:
+		if x.FunctionCall != nil {
+			errs = append(errs, validateFunctionCalls(surfaceID, path+"/functionCall", x.FunctionCall, cat)...)
+		}
+	case map[string]any:
+		if name, ok := x["call"].(string); ok && name != "" {
+			if _, hasArgs := x["args"]; hasArgs && !cat.HasFunction(name) {
+				errs = append(errs, validationErr(surfaceID, path+"/call", "unknown function %q", name))
+			}
+		}
+		for k, val := range x {
+			errs = append(errs, validateFunctionCalls(surfaceID, path+"/"+escapeToken(k), val, cat)...)
+		}
+	case []any:
+		for i, item := range x {
+			errs = append(errs, validateFunctionCalls(surfaceID, fmt.Sprintf("%s/%d", path, i), item, cat)...)
+		}
+	}
+	return errs
+}
+
 // ValidateSurfaceTree checks that a fully assembled surface forms a valid
 // component tree: a root must exist, every referenced child must be defined,
 // component types must exist in the catalog, and there must be no cycles.
 func ValidateSurfaceTree(s *Surface, cat *Catalog) []ValidationError {
+	if s == nil {
+		return []ValidationError{validationErr("", "", "surface is nil")}
+	}
 	var errs []ValidationError
 
 	if _, ok := s.Root(); !ok {
@@ -99,6 +177,9 @@ func ValidateSurfaceTree(s *Surface, cat *Catalog) []ValidationError {
 	for id, c := range s.Components {
 		if cat != nil && c.Type != "" && !cat.HasComponent(c.Type) {
 			errs = append(errs, validationErr(s.ID, "/"+id, "unknown component type %q", c.Type))
+		}
+		if cat != nil {
+			errs = append(errs, validateFunctionCalls(s.ID, "/"+id, c.Props, cat)...)
 		}
 		for _, ref := range childRefs(c, cat) {
 			if _, ok := s.Components[ref]; !ok {

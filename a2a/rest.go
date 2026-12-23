@@ -3,6 +3,7 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,8 +158,8 @@ func (s *Server) handleRESTGetTask(w http.ResponseWriter, r *http.Request) {
 	var historyLength *int
 	if raw := r.URL.Query().Get("historyLength"); raw != "" {
 		val, err := strconv.Atoi(raw)
-		if err != nil {
-			writeRESTError(w, http.StatusBadRequest, "invalid historyLength: %v", err)
+		if err != nil || val < 0 {
+			writeRESTError(w, http.StatusBadRequest, "invalid historyLength: %v", raw)
 			return
 		}
 		historyLength = &val
@@ -169,7 +170,13 @@ func (s *Server) handleRESTGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordTask(task)
-	writeRESTJSON(w, taskToV1(task))
+	response := task
+	if historyLength != nil && len(response.History) > *historyLength {
+		trimmed := cloneTask(response)
+		trimmed.History = trimmed.History[len(trimmed.History)-*historyLength:]
+		response = trimmed
+	}
+	writeRESTJSON(w, taskToV1(response))
 }
 
 // handleRESTTaskAction handles POST /rest/tasks/{idAndAction}
@@ -198,9 +205,14 @@ func (s *Server) handleRESTTaskAction(w http.ResponseWriter, r *http.Request) {
 			writeRESTError(w, http.StatusBadRequest, "streaming not supported")
 			return
 		}
-		ts, err := s.handler.(interface {
+		resub, ok := s.handler.(interface {
 			ResubscribeTask(ctx context.Context, taskID string) (*TaskStream, error)
-		}).ResubscribeTask(ctx, id)
+		})
+		if !ok {
+			writeRESTError(w, http.StatusNotImplemented, "task resubscription is not supported by this handler")
+			return
+		}
+		ts, err := resub.ResubscribeTask(ctx, id)
 		if err != nil {
 			writeRESTError(w, http.StatusInternalServerError, "subscribe failed: %v", err)
 			return
@@ -384,6 +396,10 @@ func (s *Server) handleRESTGetExtendedAgentCard(w http.ResponseWriter, _ *http.R
 		writeRESTError(w, http.StatusNotFound, "extended Agent Card not configured")
 		return
 	}
+	if s.auth.APIKey == "" && s.auth.BearerToken == "" {
+		writeRESTError(w, http.StatusForbidden, "extended Agent Card requires an authentication mechanism")
+		return
+	}
 	writeRESTJSON(w, s.effectiveExtendedAgentCard())
 }
 
@@ -495,9 +511,14 @@ func readRESTBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byt
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxRequestBody
 	}
-	lr := io.LimitReader(r.Body, maxBytes)
-	body, err := io.ReadAll(lr)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeRESTError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return nil, false
+		}
 		writeRESTError(w, http.StatusBadRequest, "failed to read body: %v", err)
 		return nil, false
 	}

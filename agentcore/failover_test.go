@@ -142,3 +142,27 @@ func TestOrderedFailoverAdvancesPastLastTarget(t *testing.T) {
 		t.Fatalf("target = %#v", target)
 	}
 }
+
+func TestOrderedFailoverDoesNotSkipMiddleTarget(t *testing.T) {
+	config := &ModelFailoverConfig{Targets: []ModelTarget{
+		{Name: "first"},
+		{Name: "second"},
+		{Name: "third"},
+	}}
+	t1, err := config.target(context.Background(), ModelFailoverContext{Attempt: 1, LastTarget: ModelTarget{Name: "primary"}})
+	if err != nil || t1.Name != "first" {
+		t.Fatalf("attempt 1 = %#v, %v", t1, err)
+	}
+	t2, err := config.target(context.Background(), ModelFailoverContext{Attempt: 2, LastTarget: t1})
+	if err != nil || t2.Name != "second" {
+		t.Fatalf("attempt 2 = %#v, %v", t2, err)
+	}
+	t3, err := config.target(context.Background(), ModelFailoverContext{Attempt: 3, LastTarget: t2})
+	if err != nil || t3.Name != "third" {
+		t.Fatalf("attempt 3 = %#v, %v", t3, err)
+	}
+	t4, err := config.target(context.Background(), ModelFailoverContext{Attempt: 4, LastTarget: t3})
+	if err != nil || t4.Name != "" {
+		t.Fatalf("attempt 4 = %#v, %v", t4, err)
+	}
+}

@@ -148,8 +148,14 @@ func (m *modelSpanMiddleware) Stream(ctx context.Context, req *ProviderRequest) 
 			if delta.FinishReason != "" {
 				finishReason = delta.FinishReason
 			}
-			if delta.Content != "" {
-				content.WriteString(delta.Content)
+			const maxSpanContentBytes = 256 * 1024
+			if delta.Content != "" && content.Len() < maxSpanContentBytes {
+				remaining := maxSpanContentBytes - content.Len()
+				if len(delta.Content) <= remaining {
+					content.WriteString(delta.Content)
+				} else {
+					content.WriteString(truncateUTF8(delta.Content, remaining))
+				}
 			}
 			if delta.Err != nil {
 				terminalErr = delta.Err

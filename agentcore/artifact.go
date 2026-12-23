@@ -28,9 +28,14 @@ type ArtifactOffloadConfig struct {
 	ExcludeTools []string
 }
 
+const defaultMaxMemoryArtifactBytes int64 = 64 << 20
+
 type MemoryArtifactStore struct {
-	mu        sync.RWMutex
-	artifacts map[string]Artifact
+	mu         sync.RWMutex
+	artifacts  map[string]Artifact
+	order      []string
+	totalBytes int64
+	MaxBytes   int64
 }
 
 func NewMemoryArtifactStore() *MemoryArtifactStore {
@@ -47,10 +52,38 @@ func (s *MemoryArtifactStore) Put(ctx context.Context, artifact Artifact) (Artif
 	if artifact.CreatedAt.IsZero() {
 		artifact.CreatedAt = time.Now()
 	}
+	cloned := cloneArtifact(artifact)
+	size := int64(len(cloned.Content))
+	maxBytes := s.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxMemoryArtifactBytes
+	}
+	if size > maxBytes {
+		return Artifact{}, fmt.Errorf("artifact size %d exceeds memory store limit %d", size, maxBytes)
+	}
 	s.mu.Lock()
-	s.artifacts[artifact.ID] = cloneArtifact(artifact)
+	if prev, exists := s.artifacts[cloned.ID]; exists {
+		s.totalBytes -= int64(len(prev.Content))
+		for i, id := range s.order {
+			if id == cloned.ID {
+				s.order = append(s.order[:i], s.order[i+1:]...)
+				break
+			}
+		}
+	}
+	for s.totalBytes+size > maxBytes && len(s.order) > 0 {
+		evictID := s.order[0]
+		s.order = s.order[1:]
+		if old, ok := s.artifacts[evictID]; ok {
+			s.totalBytes -= int64(len(old.Content))
+			delete(s.artifacts, evictID)
+		}
+	}
+	s.artifacts[cloned.ID] = cloned
+	s.order = append(s.order, cloned.ID)
+	s.totalBytes += size
 	s.mu.Unlock()
-	return cloneArtifact(artifact), nil
+	return cloneArtifact(cloned), nil
 }
 
 func (s *MemoryArtifactStore) Get(ctx context.Context, id string) (Artifact, error) {
@@ -94,7 +127,8 @@ func offloadToolResults(ctx context.Context, cfg *ArtifactOffloadConfig, results
 	if minBytes <= 0 {
 		minBytes = 50 * 1024
 	}
-	excluded := make(map[string]bool, len(cfg.ExcludeTools))
+	excluded := make(map[string]bool, len(cfg.ExcludeTools)+1)
+	excluded["artifact_read"] = true
 	for _, name := range cfg.ExcludeTools {
 		excluded[name] = true
 	}

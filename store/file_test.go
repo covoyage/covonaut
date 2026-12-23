@@ -125,3 +125,77 @@ func TestFileStoreNewCreatesDir(t *testing.T) {
 	}
 	_ = fs
 }
+
+func TestFileStoreSaveModeAndCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+
+	if err := fs.Save(context.Background(), "secret", agentcore.StateSnapshot{}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "secret.json"))
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", fi.Mode().Perm())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := fs.Save(ctx, "canceled", agentcore.StateSnapshot{}); err == nil {
+		t.Fatal("expected error for canceled Save")
+	}
+	if _, err := fs.Load(ctx, "secret"); err == nil {
+		t.Fatal("expected error for canceled Load")
+	}
+	if err := fs.Delete(ctx, "secret"); err == nil {
+		t.Fatal("expected error for canceled Delete")
+	}
+	if _, err := fs.List(ctx); err == nil {
+		t.Fatal("expected error for canceled List")
+	}
+	if _, err := fs.Has(ctx, "secret"); err == nil {
+		t.Fatal("expected error for canceled Has")
+	}
+}
+
+func TestFileStoreConcurrentSaveLoad(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	done := make(chan error, 2)
+	go func() {
+		for i := 0; i < 50; i++ {
+			if err := fs.Save(ctx, "shared", agentcore.StateSnapshot{Turn: int64(i)}); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	go func() {
+		for i := 0; i < 50; i++ {
+			_, err := fs.Load(ctx, "shared")
+			if err != nil && !os.IsNotExist(err) {
+				// Read error before first save is wrapped; ignore only not-exist.
+				if i > 5 {
+					done <- err
+					return
+				}
+			}
+		}
+		done <- nil
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent op failed: %v", err)
+		}
+	}
+}

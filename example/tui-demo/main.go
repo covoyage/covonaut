@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/covoyage/covonaut/tui"
 	core "github.com/covoyage/covonaut/tui/core"
 	"github.com/covoyage/covonaut/tui/terminal"
-	"github.com/covoyage/covonaut/tui"
 )
 
 // ---------------------------------------------------------------------------

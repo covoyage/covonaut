@@ -865,5 +865,3 @@ func TestChatHistorySearchHighlightAndWidthPreservingJump(t *testing.T) {
 		t.Fatalf("expected highlighted search match in viewport lines: %q", lines)
 	}
 }
-
-

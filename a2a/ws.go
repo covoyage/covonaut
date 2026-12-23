@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,15 @@ var upgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
 	CheckOrigin: func(r *http.Request) bool {
-		return true
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin == "" {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
 	},
 }
 
@@ -26,6 +35,7 @@ type wsConn struct {
 	conn   *websocket.Conn
 	mu     sync.Mutex
 	closed bool
+	done   chan struct{}
 }
 
 func (c *wsConn) writeJSON(v any) error {
@@ -44,6 +54,9 @@ func (c *wsConn) close() error {
 		return nil
 	}
 	c.closed = true
+	if c.done != nil {
+		close(c.done)
+	}
 	return c.conn.Close()
 }
 
@@ -51,6 +64,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if s.auth.APIKey != "" || s.auth.BearerToken != "" {
 		key := r.URL.Query().Get("apiKey")
 		token := r.URL.Query().Get("token")
+		if key == "" {
+			key = r.Header.Get("X-API-Key")
+		}
+		if token == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+				token = strings.TrimPrefix(auth, "Bearer ")
+			}
+		}
 		if !s.checkWSAuth(key, token) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -62,6 +83,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("websocket upgrade failed", "error", err)
 		return
 	}
+	conn.SetReadLimit(4 << 20)
 
 	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	conn.SetPongHandler(func(string) error {
@@ -69,7 +91,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 
-	wc := &wsConn{conn: conn}
+	wc := &wsConn{conn: conn, done: make(chan struct{})}
 	go s.wsPingLoop(wc)
 	go s.wsReadLoop(wc)
 }
@@ -80,6 +102,8 @@ func (s *Server) wsPingLoop(wc *wsConn) {
 
 	for {
 		select {
+		case <-wc.done:
+			return
 		case <-ticker.C:
 			wc.mu.Lock()
 			if wc.closed {
@@ -127,6 +151,14 @@ func (s *Server) wsReadLoop(wc *wsConn) {
 				JSONRPC: "2.0",
 				ID:      nil,
 				Error:   &JSONRPCError{Code: JSONRPCParseError, Message: err.Error()},
+			})
+			continue
+		}
+		if req.JSONRPC != "2.0" {
+			wc.writeJSON(JSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &JSONRPCError{Code: JSONRPCInvalidRequest, Message: "jsonrpc must be 2.0"},
 			})
 			continue
 		}
@@ -643,6 +675,8 @@ func (c *WSConnection) tryReconnect() bool {
 	}
 	oldConn := c.conn
 	c.conn = conn
+	c.retryNum = 0
+	c.maxRetry = c.client.maxRetries
 	c.mu.Unlock()
 
 	oldConn.Close()
@@ -697,6 +731,9 @@ func (c *WSConnection) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.cancel != nil {
+		c.cancel()
+	}
 	_ = c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(5*time.Second))
 	return c.conn.Close()
 }

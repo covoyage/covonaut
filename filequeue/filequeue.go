@@ -42,17 +42,17 @@ func (fmq *FileMutationQueue) WithFile(path string, fn func() error) error {
 	fmq.mu.Unlock()
 
 	l.mu.Lock()
-	err := fn()
-	l.mu.Unlock()
+	defer func() {
+		l.mu.Unlock()
+		fmq.mu.Lock()
+		l.refs--
+		if l.refs == 0 && fmq.queues[key] == l {
+			delete(fmq.queues, key)
+		}
+		fmq.mu.Unlock()
+	}()
 
-	fmq.mu.Lock()
-	l.refs--
-	if l.refs == 0 {
-		delete(fmq.queues, key)
-	}
-	fmq.mu.Unlock()
-
-	return err
+	return fn()
 }
 
 // WithFileResult is a generic version of WithFile that returns a value.
@@ -67,13 +67,44 @@ func WithFileResult[T any](fmq *FileMutationQueue, path string, fn func() (T, er
 }
 
 func resolveKey(path string) string {
+	return resolveKeyDepth(path, 0)
+}
+
+const maxSymlinkDepth = 40
+
+func resolveKeyDepth(path string, depth int) string {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		return real
 	}
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(realDir, base)
+	if depth < maxSymlinkDepth {
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Readlink(path); err == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(path), target)
+				}
+				return resolveKeyDepth(filepath.Clean(target), depth+1)
+			}
+		}
+	}
+	// Walk upward until an ancestor directory resolves via EvalSymlinks so
+	// dangling symlinks and paths in not-yet-created subdirectories canonicalize.
+	var suffix []string
+	cur := filepath.Clean(path)
+	if abs, err := filepath.Abs(cur); err == nil {
+		cur = abs
+	}
+	for {
+		dir := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			parts := append([]string{realDir, base}, suffix...)
+			return filepath.Join(parts...)
+		}
+		if dir == cur {
+			break
+		}
+		suffix = append([]string{base}, suffix...)
+		cur = dir
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		return filepath.Clean(abs)
@@ -88,13 +119,43 @@ func (fmq *FileMutationQueue) ReadFileSafe(path string) ([]byte, error) {
 	})
 }
 
-// WriteFileSafe writes a file through the mutation queue.
+// WriteFileSafe writes a file atomically through the mutation queue.
 func (fmq *FileMutationQueue) WriteFileSafe(path string, data []byte, perm os.FileMode) error {
 	return fmq.WithFile(path, func() error {
-		dir := filepath.Dir(path)
+		target := path
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			target = resolveKey(path)
+		}
+		dir := filepath.Dir(target)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(path, data, perm)
+		mode := perm
+		if info, err := os.Stat(target); err == nil {
+			mode = info.Mode().Perm()
+		}
+		tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmp.Name()
+		defer os.Remove(tmpPath)
+
+		if err := tmp.Chmod(mode); err != nil {
+			tmp.Close()
+			return err
+		}
+		if _, err := tmp.Write(data); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			return err
+		}
+		return os.Rename(tmpPath, target)
 	})
 }

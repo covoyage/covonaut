@@ -36,3 +36,7 @@ func startResizeNotifications(events chan os.Signal) func() {
 		<-done
 	}
 }
+
+func startTerminationNotifications(chan os.Signal) func() { return func() {} }
+
+func reraiseTerminationSignal(os.Signal) {}

@@ -307,7 +307,7 @@ func SkipAnsiSeq(s string, i int) int {
 			j++
 		}
 		return 0 // incomplete CSI — caller treats as pending
-	case ']', '_', 'P', '^':
+	case ']', '_', 'P', '^', 'X':
 		j := i + 2
 		for j < len(s) {
 			if s[j] == 0x07 {
@@ -332,6 +332,22 @@ func SkipAnsiSeq(s string, i int) int {
 // TruncateToWidth truncates s to at most maxWidth terminal cells, preserving
 // ANSI codes and appending ellipsis ("…") if truncation occurred.
 // Pass "" for ellipsis to disable.
+func isSGRReset(seq string) bool {
+	if len(seq) < 3 || seq[0] != 0x1B || seq[1] != '[' || seq[len(seq)-1] != 'm' {
+		return false
+	}
+	params := seq[2 : len(seq)-1]
+	if params == "" {
+		return true
+	}
+	for _, part := range strings.Split(params, ";") {
+		if part != "" && part != "0" {
+			return false
+		}
+	}
+	return true
+}
+
 func TruncateToWidth(s string, maxWidth int64, ellipsis string) string {
 	if maxWidth <= 0 {
 		return ""
@@ -350,19 +366,18 @@ func TruncateToWidth(s string, maxWidth int64, ellipsis string) string {
 	b.Grow(len(s))
 	var used int64
 	i := 0
-	openStyles := false
+	style := DefaultStyle
 
 	for i < len(s) {
 		c := s[i]
 		if c == 0x1B {
 			adv := SkipAnsiSeq(s, i)
 			if adv > 0 {
-				b.WriteString(s[i : i+adv])
-				openStyles = true
-				if i+1 < len(s) && s[i+1] == '[' && adv >= 3 && s[i+adv-1] == 'm' &&
-					(adv == 3 || s[i+2] == '0') {
-					openStyles = false
+				seq := s[i : i+adv]
+				if isSGRSequence(s, i, adv) {
+					style = ParseSGR(s[i+2:i+adv-1], style)
 				}
+				b.WriteString(seq)
 				i += adv
 				continue
 			}
@@ -380,7 +395,7 @@ func TruncateToWidth(s string, maxWidth int64, ellipsis string) string {
 		i += size
 	}
 
-	if openStyles {
+	if !style.Equal(DefaultStyle) {
 		b.WriteString(ansiReset)
 	}
 	b.WriteString(ellipsis)
@@ -403,8 +418,8 @@ func PadToWidth(s string, width int64) string {
 }
 
 // SliceByColumn returns the substring covering visible columns [start, end).
-// ANSI escapes inside the range are preserved; a reset is appended if the
-// slice starts or ends inside a styled region.
+// ANSI escapes inside the range are preserved; active SGR styles are reopened
+// at the start of the slice and reset at the end when still non-default.
 func SliceByColumn(s string, start, end int64) string {
 	if end <= start {
 		return ""
@@ -412,6 +427,8 @@ func SliceByColumn(s string, start, end int64) string {
 	var b strings.Builder
 	var col int64
 	i := 0
+	style := DefaultStyle
+	emittedStyle := false
 	openStyles := false
 
 	for i < len(s) {
@@ -419,10 +436,15 @@ func SliceByColumn(s string, start, end int64) string {
 		if c == 0x1B {
 			adv := SkipAnsiSeq(s, i)
 			if adv > 0 {
-				if col >= start && col < end {
+				if isSGRSequence(s, i, adv) {
+					style = ParseSGR(s[i+2:i+adv-1], style)
+					if col >= start && col < end && emittedStyle {
+						b.WriteString(s[i : i+adv])
+						openStyles = !style.Equal(DefaultStyle)
+					}
+				} else if col >= start && col < end {
 					b.WriteString(s[i : i+adv])
 				}
-				openStyles = true
 				i += adv
 				continue
 			}
@@ -436,12 +458,19 @@ func SliceByColumn(s string, start, end int64) string {
 			break
 		}
 		if col >= start {
+			if !emittedStyle {
+				if !style.Equal(DefaultStyle) {
+					b.WriteString(RenderSGR(DefaultStyle, style))
+					openStyles = true
+				}
+				emittedStyle = true
+			}
 			b.WriteString(s[i : i+size])
 		}
 		col += rw
 		i += size
 	}
-	if openStyles {
+	if openStyles && !isSGRReset(b.String()) {
 		b.WriteString(ansiReset)
 	}
 	return b.String()
@@ -465,31 +494,113 @@ func WrapAnsi(text string, width int64) []string {
 }
 
 func wrapOneLine(line string, width int64) []string {
-	if VisibleWidth(line) <= width {
+	if width <= 0 || VisibleWidth(line) <= width {
 		return []string{line}
 	}
 	var out []string
-	cur := line
-	for VisibleWidth(cur) > width {
-		// Try to break on the last whitespace that still fits.
-		breakAt := findBreakColumn(cur, width)
-		left := SliceByColumn(cur, 0, breakAt)
-		right := SliceByColumn(cur, breakAt, VisibleWidth(cur))
-		out = append(out, strings.TrimRight(left, " \t"))
-		cur = strings.TrimLeft(right, " \t")
-		if cur == "" {
-			return out
+	var cur strings.Builder
+	var curW int64
+	style := DefaultStyle
+	lineStyleOpen := false
+
+	// Track the last whitespace opportunity inside the current line buffer.
+	wsBufLen := -1
+	wsSrcEnd := -1
+	wsStyle := DefaultStyle
+
+	trimBufRight := func(s string) string {
+		return strings.TrimRight(s, " \t")
+	}
+	flush := func(seg string, endStyle Style) {
+		if lineStyleOpen && !endStyle.Equal(DefaultStyle) {
+			seg += ansiReset
+		}
+		out = append(out, seg)
+		cur.Reset()
+		curW = 0
+		wsBufLen = -1
+		wsSrcEnd = -1
+		lineStyleOpen = false
+	}
+	ensureStyle := func() {
+		if !lineStyleOpen && !style.Equal(DefaultStyle) {
+			cur.WriteString(RenderSGR(DefaultStyle, style))
+			lineStyleOpen = true
 		}
 	}
-	if cur != "" {
-		out = append(out, cur)
+
+	i := 0
+	for i < len(line) {
+		if line[i] == 0x1B {
+			adv := SkipAnsiSeq(line, i)
+			if adv > 0 {
+				if isSGRSequence(line, i, adv) {
+					style = ParseSGR(line[i+2:i+adv-1], style)
+					if cur.Len() > 0 {
+						cur.WriteString(line[i : i+adv])
+						lineStyleOpen = !style.Equal(DefaultStyle)
+					}
+				} else {
+					cur.WriteString(line[i : i+adv])
+				}
+				i += adv
+				continue
+			}
+		}
+		r, _ := utf8.DecodeRuneInString(line[i:])
+		rw, size := nextCluster(line, i)
+		if size <= 0 {
+			i++
+			continue
+		}
+		if curW > 0 && curW+rw > width {
+			if wsBufLen >= 0 {
+				prefix := trimBufRight(cur.String()[:wsBufLen])
+				remainder := cur.String()[wsBufLen:]
+				_ = wsSrcEnd
+				flush(prefix, wsStyle)
+				// Skip leading whitespace in the remainder, preserving ANSI sequences.
+				if strings.TrimLeft(StripAnsi(remainder), " \t") != "" {
+					cur.WriteString(strings.TrimLeft(remainder, " \t"))
+					curW = VisibleWidth(cur.String())
+					lineStyleOpen = !style.Equal(DefaultStyle)
+				}
+			} else {
+				flush(cur.String(), style)
+			}
+			// Skip leading whitespace at the start of the newly wrapped line.
+			if curW == 0 && (r == ' ' || r == '\t') {
+				i += size
+				continue
+			}
+			// If remainder still overflows with the incoming glyph, wrap again.
+			if curW > 0 && curW+rw > width {
+				flush(cur.String(), style)
+			}
+		}
+		ensureStyle()
+		cur.WriteString(line[i : i+size])
+		curW += rw
+		if r == ' ' || r == '\t' {
+			wsBufLen = cur.Len()
+			wsSrcEnd = i + size
+			wsStyle = style
+		}
+		i += size
+	}
+	if cur.Len() > 0 || len(out) == 0 {
+		seg := cur.String()
+		if lineStyleOpen && !style.Equal(DefaultStyle) {
+			seg += ansiReset
+		}
+		out = append(out, seg)
 	}
 	return out
 }
 
 // findBreakColumn returns the column at which to wrap the string: the column
-// right after the last whitespace that fits within width. Falls back to
-// width itself if there is no suitable whitespace.
+// right after the last whitespace that fits within width. Falls back to the
+// current column before an overflowing glyph so wide runes are never dropped.
 func findBreakColumn(s string, width int64) int64 {
 	var col int64
 	var lastWS int64 = -1
@@ -517,7 +628,10 @@ func findBreakColumn(s string, width int64) int64 {
 			if lastWS > 0 {
 				return lastWS
 			}
-			return width
+			if col > 0 {
+				return col
+			}
+			return rw
 		}
 		if r == ' ' || r == '\t' {
 			lastWS = col + rw

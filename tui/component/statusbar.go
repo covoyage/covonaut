@@ -16,7 +16,7 @@ type StatusBarSection struct {
 }
 
 type StatusBar struct {
-	mu      sync.RWMutex
+	mu       sync.RWMutex
 	sections []StatusBarSection
 	elapsed  time.Duration
 	running  bool

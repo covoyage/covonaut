@@ -173,4 +173,3 @@ func TestA2AV1AndBidirectionalClientMessageBindings(t *testing.T) {
 		t.Fatalf("client data model metadata round-trip failed: (%+v, %v, %v)", dm, ok, err)
 	}
 }
-

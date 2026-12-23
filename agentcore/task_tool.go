@@ -112,6 +112,12 @@ func TaskTool(name string, options []TaskOption) *Tool {
 					"task_tool:"+name,
 				)
 			}
+			if subTool.Func == nil {
+				return nil, WrapNodeError(
+					fmt.Errorf("agent %q tool function is nil", params.Agent),
+					"task_tool:"+name,
+				)
+			}
 			result, err := subTool.Func(ctx, wrapped)
 			if err != nil {
 				return nil, WrapNodeError(err, "task_tool:"+name)
@@ -133,9 +139,9 @@ func TaskToolFromConfigs(name string, configs []Config) *Tool {
 			cfg.Name = name
 		}
 		options[i] = TaskOption{
-			Name: name,
+			Name:        name,
 			Description: fmt.Sprintf("Delegate to the %q sub-agent", name),
-			Tool: AgentAsTool(cfg),
+			Tool:        AgentAsTool(cfg),
 		}
 	}
 	return TaskTool(name, options)

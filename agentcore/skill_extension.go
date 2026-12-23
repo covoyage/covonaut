@@ -287,6 +287,9 @@ func (e *skillExtension) AfterModelCall(_ context.Context, arc *AgentRunContext,
 	}
 
 	if loadedSkillNames(arc.Messages)[item.Name] {
+		if skillModelInvocationCount(arc.Messages, item.Name) >= maxModelSkillReinvocations {
+			return
+		}
 		e.emitSkillLoaded(item, skillMetadataSourceModel, cmd.Args)
 		arc.Agent.FollowUp(Message{
 			Role:    RoleSystem,
@@ -326,6 +329,23 @@ func (e *skillExtension) availableNames() []string {
 		names = append(names, item.Name)
 	}
 	return names
+}
+
+const maxModelSkillReinvocations = 2
+
+func skillModelInvocationCount(msgs []Message, target string) int {
+	count := 0
+	for _, msg := range msgs {
+		if msg.Metadata == nil {
+			continue
+		}
+		name, _ := msg.Metadata[skillMetadataNameKey].(string)
+		source, _ := msg.Metadata[skillMetadataSourceKey].(string)
+		if name == target && source == skillMetadataSourceModel {
+			count++
+		}
+	}
+	return count
 }
 
 func loadedSkillNames(msgs []Message) map[string]bool {

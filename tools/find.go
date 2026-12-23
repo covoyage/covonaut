@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -130,50 +132,156 @@ func NewFindTool(cwd string, cfg *FindToolConfig) *agentcore.Tool {
 				limit = *input.Limit
 			}
 
-			// Try fd first.
-			if fdPath, err := exec.LookPath("fd"); err == nil {
-				return runFd(ctx, fdPath, searchPath, input.Pattern, limit, cfg)
+			// Honor custom FindOperations (e.g. remote/mocked backends) by only
+			// using the local fd binary with DefaultFindOperations.
+			if _, isDefault := cfg.Operations.(DefaultFindOperations); isDefault {
+				if fdPath, err := exec.LookPath("fd"); err == nil {
+					return runFd(ctx, fdPath, searchPath, input.Pattern, limit, cfg)
+				}
 			}
 
 			// Fallback to filepath.Glob.
-			return runGlob(searchPath, input.Pattern, limit, cfg)
+			return runGlob(ctx, searchPath, input.Pattern, limit, cfg)
 		},
 	}
 }
 
+const (
+	maxFdIgnoreFiles = 64
+	maxFdOutputLines = 50000
+)
+
 func runFd(ctx context.Context, fdPath, searchPath, pattern string, limit int, cfg *FindToolConfig) (any, error) {
 	args := []string{"--glob", "--color=never", "--hidden"}
 
-	// Collect .gitignore files.
-	gitignoreFiles := []string{}
+	// Collect up to maxFdIgnoreFiles .gitignore files, avoiding E2BIG argv overflow.
+	gitignoreCount := 0
 	filepath.WalkDir(searchPath, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			base := filepath.Base(path)
+			if base == ".git" || base == "node_modules" || base == "vendor" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if filepath.Base(path) == ".gitignore" {
-			gitignoreFiles = append(gitignoreFiles, path)
+			args = append(args, "--ignore-file", path)
+			gitignoreCount++
+			if gitignoreCount >= maxFdIgnoreFiles {
+				return filepath.SkipAll
+			}
 		}
 		return nil
 	})
-	for _, gi := range gitignoreFiles {
-		args = append(args, "--ignore-file", gi)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	args = append(args, pattern, searchPath)
+	args = append(args, "--", pattern, searchPath)
 
 	cmd := exec.CommandContext(ctx, fdPath, args...)
-	output, err := cmd.Output()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
-			return resultErrf("fd error: %s", string(exitErr.Stderr))
-		}
-		return runGlob(searchPath, pattern, limit, cfg)
+		return runGlob(ctx, searchPath, pattern, limit, cfg)
+	}
+	if err := cmd.Start(); err != nil {
+		return runGlob(ctx, searchPath, pattern, limit, cfg)
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	var lines []string
+	maxLines := maxFdOutputLines
+	if limit > 0 && limit*4 > maxLines {
+		maxLines = limit * 4
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	capped := false
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+		if len(lines) >= maxLines {
+			capped = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			break
+		}
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !capped {
+		if waitErr != nil {
+			if stderr.Len() > 0 {
+				return resultErrf("fd error: %s", strings.TrimSpace(stderr.String()))
+			}
+			return runGlob(ctx, searchPath, pattern, limit, cfg)
+		}
+		if scanErr != nil {
+			return runGlob(ctx, searchPath, pattern, limit, cfg)
+		}
+	}
+
+	if len(lines) == 0 {
+		return result("No files found matching pattern", nil)
+	}
 	return formatFindResults(lines, searchPath, limit, cfg)
 }
 
-func runGlob(searchPath, pattern string, limit int, cfg *FindToolConfig) (any, error) {
+func runGlob(ctx context.Context, searchPath, pattern string, limit int, cfg *FindToolConfig) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, isDefault := cfg.Operations.(DefaultFindOperations); isDefault {
+		var results []string
+		ignore := []string{"node_modules", ".git"}
+		err := filepath.WalkDir(searchPath, func(path string, info os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return filepath.SkipAll
+			}
+			if info.IsDir() {
+				for _, i := range ignore {
+					if matched, _ := filepath.Match(i, filepath.Base(path)); matched {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			matched, _ := filepath.Match(pattern, filepath.Base(path))
+			if !matched && strings.Contains(pattern, "**") {
+				matched, _ = filepath.Match(pattern, path)
+			}
+			if matched {
+				results = append(results, path)
+				if len(results) >= limit {
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		})
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return resultErrf("search failed: %w", err)
+		}
+		return formatFindResults(results, searchPath, limit, cfg)
+	}
 	results, err := cfg.Operations.Glob(pattern, searchPath, []string{"node_modules", ".git"}, limit)
 	if err != nil {
 		return resultErrf("search failed: %w", err)
@@ -186,23 +294,37 @@ func formatFindResults(results []string, searchPath string, limit int, cfg *Find
 		return result("No files found matching pattern", nil)
 	}
 
+	cleanSearch := filepath.Clean(searchPath)
+	sep := string(filepath.Separator)
+	searchPrefix := cleanSearch
+	if !strings.HasSuffix(searchPrefix, sep) {
+		searchPrefix += sep
+	}
+
 	var relativized []string
 	for _, line := range results {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		hadTrailingSlash := strings.HasSuffix(line, "/") || strings.HasSuffix(line, string(filepath.Separator))
-		relPath := line
-		if strings.HasPrefix(line, searchPath) {
-			relPath = line[len(searchPath)+1:]
-		} else {
-			relPath, _ = filepath.Rel(searchPath, line)
+		hadTrailingSlash := strings.HasSuffix(line, "/") || strings.HasSuffix(line, sep)
+		cleanLine := filepath.Clean(line)
+		if cleanLine == cleanSearch {
+			continue
+		}
+		relPath := cleanLine
+		if strings.HasPrefix(cleanLine, searchPrefix) {
+			relPath = cleanLine[len(searchPrefix):]
+		} else if rel, err := filepath.Rel(cleanSearch, cleanLine); err == nil {
+			relPath = rel
 		}
 		if hadTrailingSlash && !strings.HasSuffix(relPath, "/") {
 			relPath += "/"
 		}
 		relativized = append(relativized, filepath.ToSlash(relPath))
+	}
+	if len(relativized) == 0 {
+		return result("No files found matching pattern", nil)
 	}
 
 	sort.Strings(relativized)

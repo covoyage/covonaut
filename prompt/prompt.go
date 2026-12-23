@@ -31,8 +31,7 @@ func (t *Template) WithStrict() *Template {
 }
 
 func (t *Template) Render(vars map[string]string) (string, error) {
-	result := t.Raw
-	merged := make(map[string]string)
+	merged := make(map[string]string, len(t.Defaults)+len(vars))
 	for k, v := range t.Defaults {
 		merged[k] = v
 	}
@@ -40,18 +39,16 @@ func (t *Template) Render(vars map[string]string) (string, error) {
 		merged[k] = v
 	}
 
-	placeholders := extractPlaceholders(t.Raw)
-	for _, name := range placeholders {
+	return renderSinglePass(t.Raw, func(name string) (string, bool, error) {
 		val, ok := merged[name]
 		if !ok {
 			if t.Strict {
-				return "", fmt.Errorf("prompt template: undefined variable %q", name)
+				return "", false, fmt.Errorf("prompt template: undefined variable %q", name)
 			}
-			continue
+			return "", false, nil
 		}
-		result = strings.ReplaceAll(result, "{{"+name+"}}", val)
-	}
-	return result, nil
+		return val, true, nil
+	})
 }
 
 // RenderMessages renders the template and wraps it as a system message.
@@ -65,11 +62,48 @@ func (t *Template) RenderMessages(vars map[string]string) ([]agentcore.Message, 
 
 // Format is a convenience shorthand for one-off rendering.
 func Format(tmpl string, vars map[string]string) string {
-	result := tmpl
-	for k, v := range vars {
-		result = strings.ReplaceAll(result, "{{"+k+"}}", v)
+	out, _ := renderSinglePass(tmpl, func(name string) (string, bool, error) {
+		val, ok := vars[name]
+		return val, ok, nil
+	})
+	return out
+}
+
+func renderSinglePass(tmpl string, lookup func(name string) (string, bool, error)) (string, error) {
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	rest := tmpl
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:start])
+		end := strings.Index(rest[start+2:], "}}")
+		if end < 0 {
+			b.WriteString(rest[start:])
+			break
+		}
+		end += start + 2
+		token := rest[start : end+2]
+		name := strings.TrimSpace(rest[start+2 : end])
+		if name == "" {
+			b.WriteString(token)
+		} else {
+			val, ok, err := lookup(name)
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				b.WriteString(val)
+			} else {
+				b.WriteString(token)
+			}
+		}
+		rest = rest[end+2:]
 	}
-	return result
+	return b.String(), nil
 }
 
 func extractPlaceholders(tmpl string) []string {

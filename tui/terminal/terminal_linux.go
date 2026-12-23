@@ -5,6 +5,8 @@ package terminal
 import (
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/term"
 )
 
 // Linux termios layout (asm-generic/termbits.h).
@@ -97,6 +99,22 @@ func makeRaw(orig termios) termios {
 	t.Cc[vmin] = 0
 	t.Cc[vtime] = 1
 	return t
+}
+
+func makeRawMode(fd uintptr) (*term.State, error) {
+	saved, err := term.GetState(int(fd))
+	if err != nil {
+		return nil, err
+	}
+	orig, err := getTermios(fd)
+	if err != nil {
+		return term.MakeRaw(int(fd))
+	}
+	raw := makeRaw(orig)
+	if err := setTermios(fd, &raw); err != nil {
+		return term.MakeRaw(int(fd))
+	}
+	return saved, nil
 }
 
 func getWinsize(fd uintptr) (cols, rows int64, err error) {

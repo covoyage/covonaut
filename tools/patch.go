@@ -22,7 +22,7 @@ type DefaultPatchOperations struct{}
 
 func (d DefaultPatchOperations) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 func (d DefaultPatchOperations) WriteFile(path string, content []byte) error {
-	return os.WriteFile(path, content, 0644)
+	return writeFilePreserveMode(path, content)
 }
 func (d DefaultPatchOperations) Stat(path string) (os.FileInfo, error) { return os.Stat(path) }
 

@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,22 +12,25 @@ import (
 	"time"
 )
 
-func trashPathPlatform(abs string, info os.FileInfo) error {
+func trashPathPlatform(ctx context.Context, abs string, info os.FileInfo) error {
 	_ = info
 	if !forceTrashMove() {
-		if err := gioTrash(abs); err == nil {
+		if err := gioTrash(ctx, abs); err == nil {
 			return nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return xdgTrash(abs)
 }
 
-func gioTrash(abs string) error {
+func gioTrash(ctx context.Context, abs string) error {
 	gio, err := exec.LookPath("gio")
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(gio, "trash", abs)
+	cmd := exec.CommandContext(ctx, gio, "trash", "--", abs)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("gio trash: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -70,12 +74,13 @@ func xdgTrash(abs string) error {
 
 func escapeTrashPath(path string) string {
 	var b strings.Builder
-	for _, r := range path {
-		if r <= 0x20 || r == '%' {
-			fmt.Fprintf(&b, "%%%02X", r)
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c <= 0x20 || c >= 0x7f || c == '%' {
+			fmt.Fprintf(&b, "%%%02X", c)
 			continue
 		}
-		b.WriteRune(r)
+		b.WriteByte(c)
 	}
 	return b.String()
 }

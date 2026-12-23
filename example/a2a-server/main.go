@@ -6,8 +6,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/covoyage/covonaut/agentcore"
 	"github.com/covoyage/covonaut/a2a"
+	"github.com/covoyage/covonaut/agentcore"
 )
 
 // stubProvider is a minimal provider for demonstration purposes.

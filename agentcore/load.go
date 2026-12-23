@@ -13,8 +13,8 @@ type ThreadConfigProvider interface {
 }
 
 type LoadAgentOptions struct {
-	ThreadID string
-	CallCfg  *CallConfig
+	ThreadID          string
+	CallCfg           *CallConfig
 	ThreadCfgProvider ThreadConfigProvider
 }
 
@@ -68,12 +68,14 @@ func LoadAgent(ctx context.Context, cfg Config, opts LoadAgentOptions) (*Agent, 
 
 	hasState, err := cfg.Store.Has(ctx, opts.ThreadID)
 	if err != nil {
+		agent.Close()
 		return nil, err
 	}
 	if !hasState {
 		return agent, nil
 	}
 	if err := agent.LoadState(ctx, opts.ThreadID); err != nil {
+		agent.Close()
 		return nil, err
 	}
 	return agent, nil
